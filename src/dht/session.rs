@@ -20,6 +20,11 @@ pub(super) struct Session {
     pub(super) id6: [u8; 20],
     pub(super) secret: [u8; 20],
     pub(super) nodes: Vec<Node>,
+    /// Nodes that failed BEP 42's id check or were otherwise unfit for the
+    /// routing table. They are still queried during lookups (they can return
+    /// peers), but they are never served to other nodes and their tokens are
+    /// ignored.
+    pub(super) lookup_nodes: Vec<Node>,
     /// Addresses that answered a query, used to prefer reachable entries.
     pub(super) reachable: HashSet<SocketAddr>,
     pub(super) tokens: HashMap<SocketAddr, Vec<u8>>,
@@ -95,6 +100,7 @@ impl Session {
             id6,
             secret: random_id(),
             nodes: Vec::new(),
+            lookup_nodes: Vec::new(),
             reachable: HashSet::new(),
             tokens: HashMap::new(),
             stored: HashMap::new(),
@@ -147,13 +153,23 @@ impl Session {
     }
 
     pub(super) fn add_node(&mut self, node: Node) {
-        if node.address.port() == 0
-            || self.socket_for(node.address).is_none()
-            || !valid_node_id(&node.id, node.address.ip())
-            || self.nodes.iter().any(|known| known.address == node.address)
-        {
+        if node.address.port() == 0 || self.socket_for(node.address).is_none() {
             return;
         }
+        // BEP 42: a node whose id does not match its address is not a valid
+        // storage target, so it never enters the routing table, is never served
+        // to other nodes and its token is ignored. It is still queried during
+        // lookups: most of the DHT does not implement BEP 42, and rejecting
+        // those nodes outright leaves a lookup with nowhere to go.
+        if !valid_node_id(&node.id, node.address.ip()) {
+            self.add_lookup_node(node);
+            return;
+        }
+        if self.nodes.iter().any(|known| known.address == node.address) {
+            return;
+        }
+        self.lookup_nodes
+            .retain(|known| known.address != node.address);
         // BEP 45: a node id is one identity even when it is reachable at
         // several addresses, so it must not occupy several table slots.
         if let Some(index) = self.nodes.iter().position(|known| known.id == node.id) {
@@ -168,6 +184,27 @@ impl Session {
         if self.nodes.len() < MAX_NODES {
             self.nodes.push(node);
         }
+    }
+
+    /// Keep a node that failed BEP 42's check as a lookup candidate only.
+    ///
+    /// The list is bounded and unique by address; the oldest entry makes room
+    /// when it is full, so a long-lived session keeps recent candidates.
+    fn add_lookup_node(&mut self, node: Node) {
+        if self.nodes.iter().any(|known| known.address == node.address || known.id == node.id) {
+            return;
+        }
+        if self
+            .lookup_nodes
+            .iter()
+            .any(|known| known.address == node.address)
+        {
+            return;
+        }
+        if self.lookup_nodes.len() >= MAX_NODES {
+            self.lookup_nodes.remove(0);
+        }
+        self.lookup_nodes.push(node);
     }
 
     /// Wait up to `timeout` for one datagram on either socket and handle it.

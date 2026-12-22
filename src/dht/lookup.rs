@@ -311,16 +311,18 @@ pub(super) fn lookup_candidates(
     let mut known: Vec<&Node> = session
         .nodes
         .iter()
+        .chain(session.lookup_nodes.iter())
         .filter(|node| !queried.contains(&node.address))
         .collect();
     known.sort_by_key(|node| xor(&node.id, target));
     // BEP 45: do not query one remote node through several sockets at once.
     let mut seen_ids: HashSet<[u8; 20]> = HashSet::new();
+    let mut seen_addresses: HashSet<SocketAddr> = candidates.iter().copied().collect();
     for node in known {
         if candidates.len() >= ALPHA {
             break;
         }
-        if seen_ids.insert(node.id) {
+        if seen_ids.insert(node.id) && seen_addresses.insert(node.address) {
             candidates.push(node.address);
         }
     }

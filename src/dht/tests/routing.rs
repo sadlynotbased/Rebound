@@ -183,9 +183,40 @@ fn routing_table_rejects_mismatched_node_ids() {
     bad[0] ^= 0x01;
     session.add_node(Node { id: bad, address });
     assert!(session.nodes.is_empty());
+    // It is still kept as a lookup candidate: non-compliant nodes can return
+    // peers even though they are never served or trusted with a token.
+    assert_eq!(session.lookup_nodes.len(), 1);
 
     session.add_node(Node { id, address });
     assert_eq!(session.nodes.len(), 1);
+    // Once verified, the lookup-only entry is folded into the table.
+    assert!(session.lookup_nodes.is_empty());
+}
+
+#[test]
+fn lookup_candidates_include_unverified_nodes() {
+    let mut session = Session::open().unwrap();
+    let target = [0u8; 20];
+    let verified: SocketAddr = "198.51.100.7:6881".parse().unwrap();
+    let unverified: SocketAddr = "198.51.100.8:6881".parse().unwrap();
+    session.add_node(Node {
+        id: compliant_node_id(verified),
+        address: verified,
+    });
+    session.add_node(Node {
+        id: [0x42u8; 20],
+        address: unverified,
+    });
+    assert_eq!(session.nodes.len(), 1);
+    assert_eq!(session.lookup_nodes.len(), 1);
+
+    let candidates = lookup_candidates(&session, &[], &HashSet::new(), &target);
+    assert!(candidates.contains(&verified));
+    assert!(candidates.contains(&unverified));
+
+    // Serving node lists stays strict.
+    let served = session.closest(&target, K, false);
+    assert!(served.iter().all(|node| node.address != unverified));
 }
 
 #[test]
