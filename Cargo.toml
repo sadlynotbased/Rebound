@@ -1,0 +1,27 @@
+[package]
+name = "rebound"
+version = "0.1.0"
+edition = "2021"
+description = "A high-performance BitTorrent client written in Rust with only the standard library"
+license = "MIT"
+
+[lib]
+name = "rebound"
+path = "src/lib.rs"
+
+[[bin]]
+name = "reb"
+path = "src/main.rs"
+
+[dependencies]
+# General-purpose HTTP/TLS client used only for https:// tracker announces
+# (the standard library has no TLS).
+ureq = "2"
+# General-purpose crypto primitives for Ed25519 signatures on mutable DHT
+# items (BEP 44/46). Already in the tree through ureq's TLS stack.
+ring = "0.17"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

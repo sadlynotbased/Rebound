@@ -1,0 +1,329 @@
+//! Iterative DHT lookups and the queries they send.
+
+use crate::bencode::{self, Value};
+use std::collections::{HashMap, HashSet};
+use std::io;
+use std::net::{SocketAddr, UdpSocket};
+use std::time::{Duration, Instant};
+
+use super::helpers::*;
+use super::session::Session;
+use super::types::*;
+
+/// Find peers for an info hash, then announce ourselves if a port is set.
+pub fn find_peers(info_hash: &[u8; 20], config: &Config) -> Result<Lookup, DhtError> {
+    let mut session = Session::open_for(config)?;
+    let bootstrap = resolve(&config.bootstrap, session.has_ipv6());
+    if bootstrap.is_empty() {
+        return Err(DhtError::NoBootstrap);
+    }
+
+    let mut queried: HashSet<SocketAddr> = HashSet::new();
+    let mut pending: HashMap<u32, SocketAddr> = HashMap::new();
+
+    for _ in 0..MAX_ROUNDS {
+        // Bootstrap addresses first (their ids are not known yet), then the
+        // known nodes closest to the target.
+        let candidates = lookup_candidates(&session, &bootstrap, &queried, info_hash);
+        if candidates.is_empty() {
+            break;
+        }
+
+        for address in candidates {
+            queried.insert(address);
+            let transaction = session.next_transaction();
+            let id = session.id_for(address).to_vec();
+            let Some(socket) = session.socket_for(address) else {
+                continue;
+            };
+            let mut args = vec![
+                ("id", Value::bytes(id)),
+                ("info_hash", Value::bytes(info_hash.to_vec())),
+            ];
+            if config.scrape {
+                args.push(("scrape", Value::int(1)));
+            }
+            send_query(socket, address, transaction, "get_peers", args)?;
+            pending.insert(transaction, address);
+        }
+
+        let deadline = Instant::now() + config.timeout;
+        while !pending.is_empty() && Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            session.receive(&mut pending, remaining)?;
+        }
+        pending.clear();
+        if session.found_peers.len() >= ENOUGH_PEERS {
+            break;
+        }
+    }
+
+    let peers = dedup(std::mem::take(&mut session.found_peers));
+
+    let mut announced = false;
+    if config.announce_port != 0 && !session.tokens.is_empty() {
+        let mut token_holders: Vec<SocketAddr> = session.tokens.keys().copied().collect();
+        token_holders.sort_by_key(|address| {
+            session
+                .nodes
+                .iter()
+                .find(|node| node.address == *address)
+                .map(|node| xor(&node.id, info_hash))
+                .unwrap_or([0xff; 20])
+        });
+        for address in token_holders.into_iter().take(K) {
+            let token = session.tokens[&address].clone();
+            let transaction = session.next_transaction();
+            let id = session.id_for(address).to_vec();
+            let Some(socket) = session.socket_for(address) else {
+                continue;
+            };
+            send_query(
+                socket,
+                address,
+                transaction,
+                "announce_peer",
+                vec![
+                    ("id", Value::bytes(id)),
+                    ("info_hash", Value::bytes(info_hash.to_vec())),
+                    ("port", Value::int(config.announce_port as i64)),
+                    ("token", Value::bytes(token)),
+                    ("implied_port", Value::int(0)),
+                ],
+            )?;
+            announced = true;
+        }
+    }
+
+    Ok(Lookup {
+        peers,
+        announced,
+        scrape: session.scrape_estimate(),
+    })
+}
+
+/// Run a `get` lookup for `target`, returning the first value `found` accepts.
+///
+/// `since` is BEP 44's optional `seq` argument: when set, responders omit items
+/// that are not newer. `topic` is BEP 50's `c` field, present only when the
+/// lookup belongs to a topic overlay.
+pub(super) fn lookup_item<T>(
+    target: &[u8; 20],
+    config: &Config,
+    since: Option<i64>,
+    topic: Option<&[u8; 20]>,
+    found: impl Fn(&Session) -> Option<T>,
+) -> Result<Option<T>, DhtError> {
+    let mut session = Session::open_for(config)?;
+    let bootstrap = resolve(&config.bootstrap, session.has_ipv6());
+    if bootstrap.is_empty() {
+        return Err(DhtError::NoBootstrap);
+    }
+
+    let mut queried: HashSet<SocketAddr> = HashSet::new();
+    let mut pending: HashMap<u32, SocketAddr> = HashMap::new();
+    for _ in 0..MAX_ROUNDS {
+        let candidates = lookup_candidates(&session, &bootstrap, &queried, target);
+        if candidates.is_empty() {
+            break;
+        }
+        for address in candidates {
+            queried.insert(address);
+            let transaction = session.next_transaction();
+            let id = session.id_for(address).to_vec();
+            let Some(socket) = session.socket_for(address) else {
+                continue;
+            };
+            let mut args = vec![
+                ("id", Value::bytes(id)),
+                ("target", Value::bytes(target.to_vec())),
+            ];
+            if let Some(since) = since {
+                args.push(("seq", Value::int(since)));
+            }
+            send_topic_query(socket, address, transaction, "get", args, topic)?;
+            pending.insert(transaction, address);
+        }
+        drain(&mut session, &mut pending, config.timeout)?;
+        if let Some(value) = found(&session) {
+            return Ok(Some(value));
+        }
+    }
+    Ok(found(&session))
+}
+
+/// Run `get` queries for `target` until enough nodes hand out write tokens.
+///
+/// Returns the session and the token holders sorted by XOR distance to the
+/// target, so a `put` can be sent to the closest ones.
+pub(super) fn lookup_token_holders(
+    target: &[u8; 20],
+    config: &Config,
+    topic: Option<&[u8; 20]>,
+) -> Result<(Session, Vec<SocketAddr>), DhtError> {
+    let mut session = Session::open_for(config)?;
+    let bootstrap = resolve(&config.bootstrap, session.has_ipv6());
+    if bootstrap.is_empty() {
+        return Err(DhtError::NoBootstrap);
+    }
+
+    let mut queried: HashSet<SocketAddr> = HashSet::new();
+    let mut pending: HashMap<u32, SocketAddr> = HashMap::new();
+    for _ in 0..MAX_ROUNDS {
+        let candidates = lookup_candidates(&session, &bootstrap, &queried, target);
+        if candidates.is_empty() {
+            break;
+        }
+        for address in candidates {
+            queried.insert(address);
+            let transaction = session.next_transaction();
+            let id = session.id_for(address).to_vec();
+            let Some(socket) = session.socket_for(address) else {
+                continue;
+            };
+            send_topic_query(
+                socket,
+                address,
+                transaction,
+                "get",
+                vec![
+                    ("id", Value::bytes(id)),
+                    ("target", Value::bytes(target.to_vec())),
+                ],
+                topic,
+            )?;
+            pending.insert(transaction, address);
+        }
+        drain(&mut session, &mut pending, config.timeout)?;
+        if session.tokens.len() >= K {
+            break;
+        }
+    }
+
+    let mut holders: Vec<SocketAddr> = session.tokens.keys().copied().collect();
+    holders.sort_by_key(|address| {
+        session
+            .nodes
+            .iter()
+            .find(|node| node.address == *address)
+            .map(|node| xor(&node.id, target))
+            .unwrap_or([0xff; 20])
+    });
+    Ok((session, holders))
+}
+
+/// Ask one node for a BEP 51 sample of the info hashes it holds.
+///
+/// The request carries a random target so the node also returns routing
+/// entries around it, but only the sample is reported here. A node that does
+/// not answer within `config.timeout`, or does not support the extension,
+/// yields an empty [`SampleResult`] with zeroed metadata.
+pub fn sample_infohashes(address: SocketAddr, config: &Config) -> Result<SampleResult, DhtError> {
+    let mut session = Session::open_for(config)?;
+    let transaction = session.next_transaction();
+    let id = session.id_for(address).to_vec();
+    let target = random_id();
+    let Some(socket) = session.socket_for(address) else {
+        return Err(DhtError::Io(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "no socket for address family",
+        )));
+    };
+    send_query(
+        socket,
+        address,
+        transaction,
+        "sample_infohashes",
+        vec![
+            ("id", Value::bytes(id)),
+            ("target", Value::bytes(target.to_vec())),
+        ],
+    )?;
+    let mut pending = HashMap::new();
+    pending.insert(transaction, address);
+    drain(&mut session, &mut pending, config.timeout)?;
+    Ok(session.sample_result())
+}
+
+pub(super) fn send_query(
+    socket: &UdpSocket,
+    address: SocketAddr,
+    transaction: u32,
+    name: &str,
+    args: Vec<(&str, Value)>,
+) -> io::Result<()> {
+    send_topic_query(socket, address, transaction, name, args, None)
+}
+
+/// Send a query, adding BEP 50's top-level `c` field when `topic` is set.
+pub(super) fn send_topic_query(
+    socket: &UdpSocket,
+    address: SocketAddr,
+    transaction: u32,
+    name: &str,
+    args: Vec<(&str, Value)>,
+    topic: Option<&[u8; 20]>,
+) -> io::Result<()> {
+    let mut message: Vec<(Vec<u8>, Value)> = vec![
+        (
+            b"t".to_vec(),
+            Value::bytes(transaction.to_be_bytes().to_vec()),
+        ),
+        (b"y".to_vec(), Value::text("q")),
+        (b"q".to_vec(), Value::text(name)),
+        (b"a".to_vec(), Value::dict(args)),
+    ];
+    if let Some(topic) = topic {
+        message.push((b"c".to_vec(), Value::bytes(topic.to_vec())));
+    }
+    socket.send_to(&bencode::encode_to_vec(&Value::dict(message)), address)?;
+    Ok(())
+}
+
+/// Receive responses until every pending query is answered or time runs out.
+pub(super) fn drain(
+    session: &mut Session,
+    pending: &mut HashMap<u32, SocketAddr>,
+    timeout: Duration,
+) -> io::Result<()> {
+    let deadline = Instant::now() + timeout;
+    while !pending.is_empty() && Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        session.receive(pending, remaining)?;
+    }
+    pending.clear();
+    Ok(())
+}
+
+/// Pick up to `ALPHA` unqueried addresses, bootstrap nodes first and then the
+/// known nodes closest to `target`.
+pub(super) fn lookup_candidates(
+    session: &Session,
+    bootstrap: &[SocketAddr],
+    queried: &HashSet<SocketAddr>,
+    target: &[u8; 20],
+) -> Vec<SocketAddr> {
+    let mut candidates: Vec<SocketAddr> = bootstrap
+        .iter()
+        .copied()
+        .filter(|address| !queried.contains(address))
+        .collect();
+    let mut known: Vec<&Node> = session
+        .nodes
+        .iter()
+        .filter(|node| !queried.contains(&node.address))
+        .collect();
+    known.sort_by_key(|node| xor(&node.id, target));
+    // BEP 45: do not query one remote node through several sockets at once.
+    let mut seen_ids: HashSet<[u8; 20]> = HashSet::new();
+    for node in known {
+        if candidates.len() >= ALPHA {
+            break;
+        }
+        if seen_ids.insert(node.id) {
+            candidates.push(node.address);
+        }
+    }
+    candidates.truncate(ALPHA);
+    candidates
+}

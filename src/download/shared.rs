@@ -1,0 +1,305 @@
+use super::*;
+
+pub(super) struct Shared {
+    pub(super) info_hash: [u8; 20],
+    /// BEP 27: only tracker-provided peers are allowed, so PEX and DHT are off.
+    pub(super) private: bool,
+    /// Full BEP 52 hash, when this is a pure v2 torrent.
+    pub(super) info_hash_v2: Option<[u8; 32]>,
+    /// Whether the v2 handshake and v2 piece verification apply.
+    pub(super) v2_only: bool,
+    /// BEP 52 piece mapping, empty unless `v2_only`.
+    pub(super) v2_pieces: Vec<Option<V2Piece>>,
+    /// BEP 52 piece layers from the torrent file, keyed by file root.
+    pub(super) v2_layers: BTreeMap<[u8; 32], Vec<[u8; 32]>>,
+    /// Piece hashes recorded during a v2 download for the final root check.
+    pub(super) v2_leaves: Option<Mutex<Vec<Option<[u8; 32]>>>>,
+    pub(super) pieces: Vec<[u8; 20]>,
+    /// Whether `pieces` has an entry for every piece. When false (a Merkle
+    /// torrent known only by its root hash) pieces are accepted provisionally
+    /// and the root is checked at the end.
+    pub(super) has_piece_hashes: bool,
+    /// BEP 30 Merkle root, checked when the download completes if piece
+    /// layers were unavailable.
+    pub(super) merkle_root: Option<[u8; 20]>,
+    /// Leaf hashes observed during a Merkle download without piece layers.
+    pub(super) merkle_leaves: Option<Mutex<Vec<Option<[u8; 20]>>>>,
+    pub(super) piece_length: u64,
+    pub(super) total_length: u64,
+    pub(super) num_pieces: usize,
+    /// Pieces covered by selected real files; the rest is padding, unselected
+    /// files, or both.
+    pub(super) wanted: Bitfield,
+    pub(super) have: Mutex<Bitfield>,
+    pub(super) availability: Mutex<Vec<u32>>,
+    pub(super) queue: Mutex<VecDeque<u32>>,
+    pub(super) storage: Mutex<Storage>,
+    pub(super) downloaded: AtomicU64,
+    pub(super) initial_downloaded: u64,
+    pub(super) started: Instant,
+    pub(super) speed: Mutex<SpeedMeter>,
+    pub(super) remaining: AtomicUsize,
+    pub(super) finished: AtomicBool,
+    pub(super) last_report: Mutex<Instant>,
+    pub(super) last_progress: Mutex<Instant>,
+    /// BEP 16 superseeding state, present only while seeding in that mode.
+    pub(super) super_seed: Option<Mutex<SuperSeed>>,
+}
+
+impl Shared {
+    pub(super) fn piece_len(&self, index: u32) -> u64 {
+        let start = index as u64 * self.piece_length;
+        self.total_length
+            .saturating_sub(start)
+            .min(self.piece_length)
+    }
+
+    /// Check a finished piece against its hash.
+    ///
+    /// Pure v2 torrents are checked against the BEP 52 file Merkle tree: when
+    /// the `.torrent` supplied piece layers the hash is compared immediately,
+    /// otherwise (magnet metadata) it is recorded for the final root check and
+    /// the piece is accepted provisionally. Without per-piece hashes (a Merkle
+    /// torrent from a magnet link) the v1 SHA-1 is recorded the same way.
+    pub(super) fn verify_piece(&self, index: u32, data: &[u8]) -> bool {
+        let entry = self.v2_pieces.get(index as usize).and_then(Option::as_ref);
+        if let Some(entry) = entry {
+            let computed = entry.compute(data);
+            // Cross-validate against the v2 tree whenever a piece hash is
+            // known, for hybrid torrents as well as pure v2 ones.
+            if let Some(expected) = entry.expected(&self.v2_layers) {
+                if expected != computed {
+                    return false;
+                }
+            }
+            if let Some(recorded) = &self.v2_leaves {
+                if let Some(slot) = recorded.lock().unwrap().get_mut(index as usize) {
+                    *slot = Some(computed);
+                }
+            }
+            if self.v2_only {
+                return true;
+            }
+        }
+        let data_hash = sha1::sha1(data);
+        if self.has_piece_hashes {
+            return self.pieces.get(index as usize) == Some(&data_hash);
+        }
+        if let Some(leaves) = &self.merkle_leaves {
+            if let Some(slot) = leaves.lock().unwrap().get_mut(index as usize) {
+                *slot = Some(data_hash);
+            }
+        }
+        true
+    }
+
+    /// The BEP 52 piece entry when a peer proof is needed before accepting it.
+    ///
+    /// That is the case for a v2 download without piece layers for this file:
+    /// [`verify_piece`](Self::verify_piece) can only record the piece hash for
+    /// the final root check, so the hash exchange asks the peer for a proof
+    /// instead.
+    pub(super) fn hash_proof_entry(&self, index: u32) -> Option<V2Piece> {
+        if !self.v2_only {
+            return None;
+        }
+        let entry = self.v2_pieces.get(index as usize)?.as_ref()?;
+        entry.expected(&self.v2_layers).is_none().then_some(*entry)
+    }
+
+    /// Bytes of the torrent stream we already have, from the piece bitfield.
+    pub(super) fn have_bytes(&self) -> u64 {
+        let have = self.have.lock().unwrap();
+        (0..self.num_pieces as u32)
+            .filter(|&index| have.get(index as usize))
+            .map(|index| self.piece_len(index))
+            .sum()
+    }
+
+    /// Whether we are a BEP 21 partial seed: no wanted piece is missing, but
+    /// the torrent as a whole is not complete.
+    pub(super) fn is_upload_only(&self) -> bool {
+        let have = self.have.lock().unwrap();
+        is_partial_seed(&have, &self.wanted)
+    }
+
+    pub(super) fn report(&self, total: u64) {
+        let now = Instant::now();
+        let mut last = self.last_report.lock().unwrap();
+        // Throttle updates so thousands of pieces do not flood the terminal.
+        if now.duration_since(*last) < Duration::from_millis(250)
+            && self.remaining.load(Ordering::Relaxed) != 0
+        {
+            return;
+        }
+        *last = now;
+        let mut meter = self.speed.lock().unwrap();
+        meter.record(now, total);
+        let speed = meter.speed(now);
+        let percent = if self.total_length == 0 {
+            100.0
+        } else {
+            total as f64 * 100.0 / self.total_length as f64
+        };
+        eprint!(
+            "\r  {percent:>6.2}%  {:.2} / {:.2} MB  {:.2} MB/s",
+            total as f64 / 1_000_000.0,
+            self.total_length as f64 / 1_000_000.0,
+            speed / 1_000_000.0
+        );
+        let _ = io::stderr().flush();
+    }
+
+    pub(super) fn note_bitfield(&self, bytes: &[u8]) -> Option<Bitfield> {
+        let bitfield = Bitfield::from_bytes(bytes, self.num_pieces).ok()?;
+        let mut availability = self.availability.lock().unwrap();
+        for (index, slot) in availability.iter_mut().enumerate() {
+            if bitfield.get(index) {
+                *slot += 1;
+            }
+        }
+        Some(bitfield)
+    }
+
+    pub(super) fn note_have(&self, index: u32) {
+        if (index as usize) < self.num_pieces {
+            self.availability.lock().unwrap()[index as usize] += 1;
+        }
+    }
+
+    /// Handle a peer losing a piece (`lt_donthave`).
+    pub(super) fn note_missing(&self, index: u32) {
+        if (index as usize) < self.num_pieces {
+            let mut availability = self.availability.lock().unwrap();
+            availability[index as usize] = availability[index as usize].saturating_sub(1);
+        }
+    }
+
+    /// Handle a peer's `have all`: every piece is available from it.
+    pub(super) fn note_have_all(&self) -> Bitfield {
+        let mut bitfield = Bitfield::new(self.num_pieces);
+        for index in 0..self.num_pieces {
+            bitfield.set(index);
+        }
+        for slot in self.availability.lock().unwrap().iter_mut() {
+            *slot += 1;
+        }
+        bitfield
+    }
+
+    /// Pieces to advertise to a new peer.
+    ///
+    /// Superseeding hides everything until the swarm holds every piece; a
+    /// normal seed simply sends its bitfield.
+    pub(super) fn advertised(&self) -> Bitfield {
+        match &self.super_seed {
+            Some(super_seed) => super_seed.lock().unwrap().advertise(),
+            None => self.have.lock().unwrap().clone(),
+        }
+    }
+
+    /// Start tracking a connection for superseeding.
+    pub(super) fn register_super_peer(&self, peer: u64) {
+        if let Some(super_seed) = &self.super_seed {
+            super_seed.lock().unwrap().register(peer);
+        }
+    }
+
+    /// Stop tracking a connection, releasing its hidden piece.
+    pub(super) fn unregister_super_peer(&self, peer: u64) {
+        if let Some(super_seed) = &self.super_seed {
+            super_seed.lock().unwrap().remove(peer);
+        }
+    }
+
+    pub(super) fn note_super_bitfield(&self, peer: u64, have: &Bitfield) {
+        if let Some(super_seed) = &self.super_seed {
+            super_seed.lock().unwrap().note_bitfield(peer, have);
+        }
+    }
+
+    pub(super) fn note_super_have(&self, peer: u64, index: u32) {
+        if let Some(super_seed) = &self.super_seed {
+            super_seed.lock().unwrap().note_have(peer, index);
+        }
+    }
+
+    pub(super) fn note_super_have_all(&self, peer: u64) {
+        if let Some(super_seed) = &self.super_seed {
+            super_seed.lock().unwrap().note_have_all(peer);
+        }
+    }
+
+    pub(super) fn note_super_missing(&self, peer: u64, index: u32) {
+        if let Some(super_seed) = &self.super_seed {
+            super_seed.lock().unwrap().note_missing(peer, index);
+        }
+    }
+
+    /// The next hidden piece to reveal to `peer`, if any (BEP 16).
+    pub(super) fn reveal_super_piece(&self, peer: u64) -> Option<u32> {
+        self.super_seed.as_ref()?.lock().unwrap().reveal(peer)
+    }
+
+    /// Whether `peer` may download piece `index` (always yes outside BEP 16).
+    pub(super) fn super_permits(&self, peer: u64, index: u32) -> bool {
+        match &self.super_seed {
+            Some(super_seed) => {
+                super_seed
+                    .lock()
+                    .unwrap()
+                    .permits(peer, index, self.piece_len(index))
+            }
+            None => true,
+        }
+    }
+
+    /// Record uploaded bytes for a hidden piece so repeats are rejected.
+    pub(super) fn note_super_served(&self, peer: u64, index: u32, length: u32) {
+        if let Some(super_seed) = &self.super_seed {
+            super_seed.lock().unwrap().served(peer, index, length);
+        }
+    }
+
+    pub(super) fn requeue(&self, piece: u32) {
+        if !self.have.lock().unwrap().get(piece as usize) {
+            self.queue.lock().unwrap().push_back(piece);
+        }
+    }
+
+    pub(super) fn endgame(&self) -> bool {
+        let remaining = self.remaining.load(Ordering::Relaxed);
+        remaining <= 4 || remaining * 100 <= self.num_pieces
+    }
+
+    pub(super) fn complete_piece(&self, piece: u32, data: &[u8]) -> io::Result<()> {
+        {
+            let mut have = self.have.lock().unwrap();
+            if have.get(piece as usize) {
+                return Ok(());
+            }
+            self.storage
+                .lock()
+                .unwrap()
+                .write_at(piece as u64 * self.piece_length, data)?;
+            have.set(piece as usize);
+            if self.wanted.get(piece as usize) {
+                // Saturating: a piece that was never counted must not wrap.
+                let _ =
+                    self.remaining
+                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
+                            remaining.checked_sub(1)
+                        });
+            }
+        }
+        self.downloaded
+            .fetch_add(data.len() as u64, Ordering::Relaxed);
+        let total = self.downloaded.load(Ordering::Relaxed);
+        *self.last_progress.lock().unwrap() = Instant::now();
+        self.report(total);
+        if self.remaining.load(Ordering::Relaxed) == 0 {
+            self.finished.store(true, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+}
