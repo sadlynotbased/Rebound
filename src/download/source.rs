@@ -365,6 +365,24 @@ pub(super) fn run_source(
         }
     }
 
+    // A transient DHT miss should not fail the download: retry before giving up.
+    let mut attempts = 0;
+    while peer_set.is_empty() && discovery.dht && attempts < 2 {
+        attempts += 1;
+        eprintln!("  no peers yet; retrying the DHT ({attempts}/2)...");
+        let config = dht::Config {
+            announce_port: if options.listen { options.port } else { 0 },
+            ..dht::Config::default()
+        };
+        match dht::find_peers(&info_hash, &config) {
+            Ok(lookup) => {
+                eprintln!("  dht: {} peer(s)", lookup.peers.len());
+                peer_set.extend(lookup.peers);
+            }
+            Err(error) => eprintln!("  dht: {error}"),
+        }
+    }
+
     let peers: Vec<SocketAddr> = peer_set.into_iter().collect();
     if peers.is_empty() && web_seeds.is_empty() && http_seeds.is_empty() {
         return Err(DownloadError::NoPeers);
