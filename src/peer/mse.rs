@@ -103,11 +103,11 @@ fn reduce_once(value: &Limbs, modulus: &Limbs) -> Limbs {
 /// Schoolbook 24x24 limb product into 48 limbs.
 fn multiply(left: &Limbs, right: &Limbs) -> [u32; 2 * LIMBS] {
     let mut out = [0u32; 2 * LIMBS];
-    for i in 0..LIMBS {
+    for (i, &left_limb) in left.iter().enumerate() {
         let mut carry = 0u64;
-        for j in 0..LIMBS {
+        for (j, &right_limb) in right.iter().enumerate() {
             let index = i + j;
-            let sum = out[index] as u64 + left[i] as u64 * right[j] as u64 + carry;
+            let sum = out[index] as u64 + left_limb as u64 * right_limb as u64 + carry;
             out[index] = sum as u32;
             carry = sum >> 32;
         }
@@ -132,9 +132,9 @@ fn montgomery_reduce(product: &[u32; 2 * LIMBS], modulus: &Limbs, factor: u32) -
     for i in 0..LIMBS {
         let multiplier = work[i].wrapping_mul(factor);
         let mut carry = 0u64;
-        for j in 0..LIMBS {
+        for (j, &modulus_limb) in modulus.iter().enumerate() {
             let index = i + j;
-            let sum = work[index] as u64 + multiplier as u64 * modulus[j] as u64 + carry;
+            let sum = work[index] as u64 + multiplier as u64 * modulus_limb as u64 + carry;
             work[index] = sum as u32;
             carry = sum >> 32;
         }

@@ -380,14 +380,16 @@ fn aligned_files(files: &[V2FileEntry], piece_length: u64) -> Vec<FileEntry> {
 
 /// Split concatenated 20-byte SHA-1 hashes.
 fn split_hashes(bytes: &[u8], field: &'static str) -> Result<Vec<[u8; 20]>, MetadataError> {
-    if bytes.len() % 20 != 0 {
+    if !bytes.len().is_multiple_of(20) {
         return Err(MetadataError::Inconsistent(match field {
             "pieces" => "pieces length is not a multiple of 20",
             _ => "hash list length is not a multiple of 20",
         }));
     }
     Ok(bytes
-        .chunks_exact(20)
+        .as_chunks::<20>()
+        .0
+        .iter()
         .map(|chunk| {
             let mut hash = [0u8; 20];
             hash.copy_from_slice(chunk);

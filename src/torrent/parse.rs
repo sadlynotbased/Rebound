@@ -86,12 +86,12 @@ pub fn parse(data: &[u8]) -> Result<TorrentFile, TorrentError> {
 /// hold concatenated 32-byte SHA-256 hashes. Both are collected in one pass so
 /// hybrid torrents keep both views. Unknown shapes are skipped so one bad
 /// entry cannot reject an otherwise usable torrent.
-fn piece_layers(
-    value: Option<&Value>,
-) -> (
+type PieceLayers = (
     BTreeMap<[u8; 20], Vec<[u8; 20]>>,
     BTreeMap<[u8; 32], Vec<[u8; 32]>>,
-) {
+);
+
+fn piece_layers(value: Option<&Value>) -> PieceLayers {
     let mut v1 = BTreeMap::new();
     let mut v2 = BTreeMap::new();
     let Some(entries) = value.and_then(Value::as_dict) else {
@@ -126,7 +126,9 @@ fn piece_layers(
 /// Split concatenated fixed-width hashes.
 fn chunk_hashes<const N: usize>(bytes: &[u8]) -> Vec<[u8; N]> {
     bytes
-        .chunks_exact(N)
+        .as_chunks::<N>()
+        .0
+        .iter()
         .map(|chunk| {
             let mut hash = [0u8; N];
             hash.copy_from_slice(chunk);

@@ -221,7 +221,7 @@ fn append_text(stack: &mut [Node], root: &mut Node, text: &str) {
 }
 
 /// Attach a finished element to its parent.
-fn attach(stack: &mut Vec<Node>, root: &mut Node, node: Node) {
+fn attach(stack: &mut [Node], root: &mut Node, node: Node) {
     match stack.last_mut() {
         Some(parent) => parent.children.push(node),
         None => root.children.push(node),
@@ -328,10 +328,9 @@ fn entity_char(entity: &str) -> Option<char> {
                 .or_else(|| entity.strip_prefix("#X"))
             {
                 u32::from_str_radix(hex, 16).ok()?
-            } else if let Some(decimal) = entity.strip_prefix('#') {
-                decimal.parse().ok()?
             } else {
-                return None;
+                let decimal = entity.strip_prefix('#')?;
+                decimal.parse().ok()?
             };
             char::from_u32(code)
         }

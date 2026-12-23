@@ -17,12 +17,12 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 
 /// Decode a hexadecimal string, returning `None` on invalid input.
 pub fn hex_decode(input: &str) -> Option<Vec<u8>> {
-    if input.len() % 2 != 0 {
+    if !input.len().is_multiple_of(2) {
         return None;
     }
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         out.push((hex_value(pair[0])? << 4) | hex_value(pair[1])?);
     }
     Some(out)

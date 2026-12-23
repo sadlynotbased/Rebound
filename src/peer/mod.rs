@@ -15,7 +15,7 @@ use std::time::Duration;
 /// A peer connection, optionally MSE-encrypted or carried over uTP.
 pub enum PeerStream {
     Plain(TcpStream),
-    Encrypted(mse::EncryptedStream),
+    Encrypted(Box<mse::EncryptedStream>),
     Utp(utp::UtpStream),
 }
 
@@ -199,7 +199,7 @@ fn connect_encrypted(
     let mut stream = mse::connect(stream, info_hash)?;
     write_handshake(&mut stream, info_hash, info_hash_v2, peer_id)?;
     let handshake = read_handshake(&mut stream, info_hash, info_hash_v2)?;
-    Ok((PeerStream::Encrypted(stream), handshake))
+    Ok((PeerStream::Encrypted(Box::new(stream)), handshake))
 }
 
 /// Build a 20-byte peer id: client prefix plus random alphanumerics.

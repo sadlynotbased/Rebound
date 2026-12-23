@@ -143,7 +143,8 @@ fn apply_peer_mask(
             // The tracker omitted i and n because the whole peer list is
             // returned. Round up so a non-compact (bencoded) peer list, whose
             // length is not a multiple of an entry, still gets a mask.
-            let entries = data.len() / entry_size + usize::from(data.len() % entry_size != 0);
+            let entries =
+                data.len() / entry_size + usize::from(!data.len().is_multiple_of(entry_size));
             (0, u32::try_from(entries.max(1)).ok()?)
         }
         // i and n are only meaningful together.

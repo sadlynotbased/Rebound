@@ -394,10 +394,7 @@ impl Driver {
         }
         self.last_ack = ack;
         self.duplicate_acks = 0;
-        loop {
-            let Some((&seq, _)) = self.unacked.first_key_value() else {
-                break;
-            };
+        while let Some((&seq, _)) = self.unacked.first_key_value() {
             if seq_before(ack, seq) {
                 break;
             }

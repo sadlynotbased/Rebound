@@ -88,7 +88,7 @@ fn newest<'a, T>(
     for entry in entries {
         match published(entry).and_then(timestamp) {
             Some(stamp) => {
-                if newest.map_or(true, |(_, current)| stamp > current) {
+                if newest.is_none_or(|(_, current)| stamp > current) {
                     newest = Some((entry, stamp));
                 }
             }

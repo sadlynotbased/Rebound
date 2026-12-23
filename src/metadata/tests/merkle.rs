@@ -198,7 +198,7 @@ fn merkle_path(leaves: &[[u8; 20]], piece: usize) -> Vec<(usize, [u8; 20])> {
         let base = level.len() - 1;
         path.push((base + (position ^ 1), level[position ^ 1]));
         let mut parents = Vec::with_capacity(level.len() / 2);
-        for pair in level.chunks_exact(2) {
+        for pair in level.as_chunks::<2>().0 {
             let mut joined = [0u8; 40];
             joined[..20].copy_from_slice(&pair[0]);
             joined[20..].copy_from_slice(&pair[1]);

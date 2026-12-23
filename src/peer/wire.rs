@@ -206,15 +206,12 @@ pub fn read_message<R: Read>(reader: &mut R) -> io::Result<Option<Message>> {
         HASHES => {
             let header = parse_hash_header(body)?;
             let hashes = &body[HASH_EXCHANGE_HEADER_SIZE..];
-            if hashes.len() % 32 != 0 {
+            if !hashes.len().is_multiple_of(32) {
                 return Err(invalid("hashes message"));
             }
             Message::Hashes {
                 header,
-                hashes: hashes
-                    .chunks_exact(32)
-                    .map(|chunk| chunk.try_into().unwrap())
-                    .collect(),
+                hashes: hashes.as_chunks::<32>().0.to_vec(),
             }
         }
         HASH_REJECT => Message::HashReject(parse_hash_request(body)?),

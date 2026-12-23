@@ -739,7 +739,7 @@ fn hash_window_stress_settles_every_piece_exactly_once() {
             !pending.is_empty(),
             "a full backlog leaves something outstanding"
         );
-        let position = if steps % 3 == 0 {
+        let position = if steps.is_multiple_of(3) {
             pending.len() - 1
         } else {
             steps % pending.len()

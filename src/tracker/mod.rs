@@ -264,9 +264,7 @@ pub fn scrape_url(announce_url: &str) -> Result<String, TrackerError> {
         .ok_or_else(|| TrackerError::InvalidUrl(announce_url.to_string()))?;
     let path_start = rest.find('/').unwrap_or(rest.len());
     let (authority, tail) = rest.split_at(path_start);
-    let path_end = tail
-        .find(|character| character == '?' || character == '#')
-        .unwrap_or(tail.len());
+    let path_end = tail.find(['?', '#']).unwrap_or(tail.len());
     let (path, suffix) = tail.split_at(path_end);
 
     let path = match path.rfind("announce") {

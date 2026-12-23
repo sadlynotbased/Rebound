@@ -41,22 +41,19 @@ pub(super) fn spawn_listener(
     // listener. Failing to bind it only disables incoming uTP peers.
     match utp::UtpListener::bind(SocketAddr::from(([0, 0, 0, 0], port))) {
         Ok(listener) => {
-            thread::spawn(move || loop {
-                match listener.accept() {
-                    Ok(stream) => {
-                        let address = stream.peer_addr();
-                        let local = stream.local_addr();
-                        let shared = Arc::clone(&shared);
-                        let pool = Arc::clone(&pool);
-                        let choke = Arc::clone(&choke);
-                        let duplicates = Arc::clone(&duplicates);
-                        thread::spawn(move || {
-                            let _ = handle_incoming_utp(
-                                stream, address, local, shared, pool, choke, peer_id, duplicates,
-                            );
-                        });
-                    }
-                    Err(_) => break,
+            thread::spawn(move || {
+                while let Ok(stream) = listener.accept() {
+                    let address = stream.peer_addr();
+                    let local = stream.local_addr();
+                    let shared = Arc::clone(&shared);
+                    let pool = Arc::clone(&pool);
+                    let choke = Arc::clone(&choke);
+                    let duplicates = Arc::clone(&duplicates);
+                    thread::spawn(move || {
+                        let _ = handle_incoming_utp(
+                            stream, address, local, shared, pool, choke, peer_id, duplicates,
+                        );
+                    });
                 }
             });
         }

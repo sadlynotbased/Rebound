@@ -91,8 +91,14 @@ fn parses_nodes_and_nodes6_from_a_response() {
             "r",
             Value::dict([
                 ("id", Value::bytes(vec![9u8; 20])),
-                ("nodes", Value::bytes(compact_nodes(&[v4.clone()]))),
-                ("nodes6", Value::bytes(compact_nodes6(&[v6.clone()]))),
+                (
+                    "nodes",
+                    Value::bytes(compact_nodes(std::slice::from_ref(&v4))),
+                ),
+                (
+                    "nodes6",
+                    Value::bytes(compact_nodes6(std::slice::from_ref(&v6))),
+                ),
             ]),
         ),
     ]);

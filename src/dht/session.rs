@@ -191,7 +191,11 @@ impl Session {
     /// The list is bounded and unique by address; the oldest entry makes room
     /// when it is full, so a long-lived session keeps recent candidates.
     fn add_lookup_node(&mut self, node: Node) {
-        if self.nodes.iter().any(|known| known.address == node.address || known.id == node.id) {
+        if self
+            .nodes
+            .iter()
+            .any(|known| known.address == node.address || known.id == node.id)
+        {
             return;
         }
         if self

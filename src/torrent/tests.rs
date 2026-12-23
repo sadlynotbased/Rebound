@@ -441,7 +441,7 @@ fn hint_torrent(files: &[(&str, i64)], similar: &[[u8; 20]], collections: &[&str
         ),
         (
             "collections",
-            Value::list(collections.iter().map(|name| Value::text(*name)).collect()),
+            Value::list(collections.iter().map(|name| Value::text(name)).collect()),
         ),
     ]);
     parse(&bencode::encode_to_vec(&torrent)).unwrap()

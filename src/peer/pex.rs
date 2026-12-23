@@ -75,7 +75,7 @@ fn split_peers(peers: &[SocketAddr]) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
 }
 
 fn parse_v4(bytes: &[u8], out: &mut Vec<SocketAddr>) {
-    for chunk in bytes.chunks_exact(6) {
+    for chunk in bytes.as_chunks::<6>().0 {
         let ip = Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]);
         let port = u16::from_be_bytes([chunk[4], chunk[5]]);
         if port != 0 && !ip.is_unspecified() {
@@ -85,7 +85,7 @@ fn parse_v4(bytes: &[u8], out: &mut Vec<SocketAddr>) {
 }
 
 fn parse_v6(bytes: &[u8], out: &mut Vec<SocketAddr>) {
-    for chunk in bytes.chunks_exact(18) {
+    for chunk in bytes.as_chunks::<18>().0 {
         let mut octets = [0u8; 16];
         octets.copy_from_slice(&chunk[..16]);
         let ip = Ipv6Addr::from(octets);

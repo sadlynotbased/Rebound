@@ -19,7 +19,9 @@ use super::super::types::*;
 pub(super) fn from_hex(text: &str) -> Vec<u8> {
     let digits: Vec<u8> = text.bytes().filter(u8::is_ascii_hexdigit).collect();
     digits
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| {
             let high = (pair[0] as char).to_digit(16).unwrap() as u8;
             let low = (pair[1] as char).to_digit(16).unwrap() as u8;

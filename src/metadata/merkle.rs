@@ -101,7 +101,7 @@ pub fn merkle_proof_v2(hashes: &[[u8; 32]], index: usize) -> Option<Vec<[u8; 32]
         // The sibling of a node sits at the other half of its pair.
         proof.push(*level.get(position ^ 1)?);
         let mut parents = Vec::with_capacity(level.len() / 2);
-        for pair in level.chunks_exact(2) {
+        for pair in level.as_chunks::<2>().0 {
             parents.push(hash_pair_v2(&pair[0], &pair[1]));
         }
         level = parents;

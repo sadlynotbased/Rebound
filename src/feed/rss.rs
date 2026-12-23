@@ -96,9 +96,6 @@ fn is_torrent_link(link: &str) -> bool {
     if link.to_ascii_lowercase().starts_with("magnet:") {
         return true;
     }
-    let path = link
-        .split(|ch| ch == '?' || ch == '#')
-        .next()
-        .unwrap_or(link);
+    let path = link.split(['?', '#']).next().unwrap_or(link);
     path.to_ascii_lowercase().ends_with(".torrent")
 }

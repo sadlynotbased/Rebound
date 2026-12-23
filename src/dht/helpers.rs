@@ -304,10 +304,7 @@ pub(super) fn bloom_insert(bloom: &mut Bloom, ip: IpAddr) {
 /// Estimate the number of items in a bloom filter using BEP 33's formula.
 pub(super) fn bloom_estimate(bloom: &Bloom) -> f64 {
     let m = f64::from(SCRAPE_BITS);
-    let zeros = bloom
-        .iter()
-        .map(|byte| u32::from(byte.count_zeros()))
-        .sum::<u32>() as f64;
+    let zeros = bloom.iter().map(|byte| byte.count_zeros()).sum::<u32>() as f64;
     let c = zeros.min(m - 1.0);
     (c / m).ln() / (SCRAPE_HASHES * (1.0 - 1.0 / m).ln())
 }
@@ -329,10 +326,7 @@ pub(super) fn estimate_count(bloom: &Bloom) -> u32 {
 ///
 /// A trailing partial hash is ignored, and an empty string yields no samples.
 pub(super) fn parse_samples(bytes: &[u8]) -> Vec<[u8; 20]> {
-    bytes
-        .chunks_exact(20)
-        .filter_map(|chunk| <[u8; 20]>::try_from(chunk).ok())
-        .collect()
+    bytes.as_chunks::<20>().0.to_vec()
 }
 
 /// Read a non-negative integer field of a BEP 51 response, or zero.
@@ -362,7 +356,9 @@ pub(super) fn sample_hashes(mut hashes: Vec<[u8; 20]>, limit: usize) -> Vec<[u8;
 
 pub(super) fn parse_nodes(bytes: &[u8]) -> Vec<Node> {
     bytes
-        .chunks_exact(26)
+        .as_chunks::<26>()
+        .0
+        .iter()
         .filter_map(|chunk| {
             let id = to_hash(&chunk[..20])?;
             let ip = Ipv4Addr::new(chunk[20], chunk[21], chunk[22], chunk[23]);
@@ -392,7 +388,9 @@ pub(super) fn compact_nodes(nodes: &[Node]) -> Vec<u8> {
 
 pub(super) fn parse_nodes6(bytes: &[u8]) -> Vec<Node> {
     bytes
-        .chunks_exact(38)
+        .as_chunks::<38>()
+        .0
+        .iter()
         .filter_map(|chunk| {
             let id = to_hash(&chunk[..20])?;
             let ip = Ipv6Addr::from(<[u8; 16]>::try_from(&chunk[20..36]).ok()?);
