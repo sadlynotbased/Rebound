@@ -217,3 +217,283 @@ fn hashpiece_with_a_bad_merkle_path_is_requeued() {
     assert!(shared.queue.lock().unwrap().contains(&index));
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+/// Shared state, temp directory, piece payloads and hashes of a test torrent.
+type ServingFixture = (Arc<Shared>, PathBuf, Vec<Vec<u8>>, Vec<[u8; 32]>);
+
+/// A v2 torrent with `piece_count` 16 KiB pieces of one file, plus its piece
+/// layer in [`Shared`] when `with_layers` is set.
+fn serving_shared(label: &str, piece_count: usize, with_layers: bool) -> ServingFixture {
+    let piece_length = metadata::V2_BLOCK_SIZE as u64;
+    let data: Vec<Vec<u8>> = (0..piece_count)
+        .map(|index| vec![0x10 + index as u8; metadata::V2_BLOCK_SIZE])
+        .collect();
+    let hashes: Vec<[u8; 32]> = data.iter().map(|piece| metadata::sha256(piece)).collect();
+    let root = metadata::merkle_root_v2(&hashes);
+    let total_length = piece_length * piece_count as u64;
+    let info = TorrentInfo {
+        name: "serving.bin".to_string(),
+        piece_length,
+        pieces: Vec::new(),
+        files: vec![FileEntry {
+            path: PathBuf::from("serving.bin"),
+            length: total_length,
+            padding: false,
+        }],
+        is_multi: false,
+        total_length,
+        private: false,
+    };
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    let directory = std::env::temp_dir().join(format!(
+        "rebound-serve-hashes-{}-{label}-{unique}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&directory);
+    let storage = Storage::create(&directory.join("serving.bin"), &info).unwrap();
+    let width = piece_count.next_power_of_two();
+    let v2_pieces = (0..piece_count)
+        .map(|index| {
+            Some(V2Piece {
+                root,
+                file_piece: index,
+                file_offset: index as u64 * piece_length,
+                file_length: total_length,
+                leaves: 1,
+                layer_nodes: width,
+                layer_size: piece_count,
+            })
+        })
+        .collect();
+    let mut layers = BTreeMap::new();
+    if with_layers {
+        layers.insert(root, hashes.clone());
+    }
+    let now = Instant::now();
+    let shared = Arc::new(Shared {
+        info_hash: [1; 20],
+        private: false,
+        info_hash_v2: Some([0x99; 32]),
+        v2_only: true,
+        v2_pieces,
+        v2_layers: layers,
+        v2_leaves: Some(Mutex::new(vec![None; piece_count])),
+        pieces: Vec::new(),
+        has_piece_hashes: false,
+        merkle_root: None,
+        merkle_leaves: None,
+        piece_length,
+        total_length,
+        num_pieces: piece_count,
+        wanted: Bitfield::new(piece_count),
+        have: Mutex::new(Bitfield::new(piece_count)),
+        availability: Mutex::new(vec![0; piece_count]),
+        queue: Mutex::new(VecDeque::new()),
+        storage: Mutex::new(storage),
+        downloaded: AtomicU64::new(0),
+        initial_downloaded: 0,
+        started: now,
+        speed: Mutex::new(SpeedMeter::new(now, 0)),
+        remaining: AtomicUsize::new(0),
+        finished: AtomicBool::new(false),
+        last_report: Mutex::new(now),
+        last_progress: Mutex::new(now),
+        super_seed: None,
+    });
+    (shared, directory, data, hashes)
+}
+
+/// Send one hash request to a serving session and return its answer.
+fn query_hashes(shared: &Arc<Shared>, header: wire::HashRequestHeader) -> wire::Message {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = spawn_merkle_session(listener, shared, address);
+    let mut socket = std::net::TcpStream::connect(address).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    wire::write_message(&mut socket, &wire::Message::HashRequest(header)).unwrap();
+    let answer = loop {
+        let Some(message) = wire::read_message(&mut socket).unwrap() else {
+            panic!("session closed before answering a hash request");
+        };
+        if matches!(
+            message,
+            wire::Message::Hashes { .. } | wire::Message::HashReject(_)
+        ) {
+            break message;
+        }
+    };
+    drop(socket);
+    let _ = server.join();
+    answer
+}
+
+#[test]
+fn hash_request_is_answered_with_a_verifiable_proof() {
+    let (shared, directory, data, hashes) = serving_shared("valid", 8, true);
+    let header = wire::HashRequestHeader {
+        pieces_root: metadata::merkle_root_v2(&hashes),
+        base_layer: 0,
+        index: 2,
+        length: 2,
+        proof_layers: 2,
+    };
+    let wire::Message::Hashes {
+        header: answered,
+        hashes: reply,
+    } = query_hashes(&shared, header)
+    else {
+        panic!("expected a hashes reply");
+    };
+    assert_eq!(answered, header);
+    // Check the reply with the client-side verifier used for downloads.
+    let item = HashPending {
+        piece: 2,
+        data: data[2].clone(),
+        entry: *shared.v2_pieces[2].as_ref().unwrap(),
+        header,
+        offset: 0,
+    };
+    assert!(verify_hash_reply(&item, &header, &reply));
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn hash_request_serves_a_wider_range() {
+    let (shared, directory, _data, hashes) = serving_shared("wide", 8, true);
+    let header = wire::HashRequestHeader {
+        pieces_root: metadata::merkle_root_v2(&hashes),
+        base_layer: 0,
+        index: 4,
+        length: 4,
+        proof_layers: 2,
+    };
+    let wire::Message::Hashes {
+        header: answered,
+        hashes: reply,
+    } = query_hashes(&shared, header)
+    else {
+        panic!("expected a hashes reply");
+    };
+    assert_eq!(answered, header);
+    // The first four hashes are the requested range, then the one uncle at
+    // the layer above it (the first proof layer is already covered by the
+    // requested hashes).
+    assert_eq!(reply.len(), 5);
+    assert_eq!(&reply[..4], &hashes[4..8]);
+    assert_eq!(reply[4], metadata::merkle_root_v2(&hashes[..4]));
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn malformed_hash_requests_are_rejected() {
+    let (shared, directory, _data, hashes) = serving_shared("reject", 8, true);
+    let good = wire::HashRequestHeader {
+        pieces_root: metadata::merkle_root_v2(&hashes),
+        base_layer: 0,
+        index: 0,
+        length: 2,
+        proof_layers: 2,
+    };
+    let cases = [
+        // Unknown pieces root.
+        wire::HashRequestHeader {
+            pieces_root: [0xee; 32],
+            ..good
+        },
+        // Length is not a power of two.
+        wire::HashRequestHeader { length: 3, ..good },
+        // Length below the BEP 52 minimum.
+        wire::HashRequestHeader { length: 1, ..good },
+        // Index is not a multiple of length.
+        wire::HashRequestHeader { index: 1, ..good },
+        // Range runs past the end of the layer.
+        wire::HashRequestHeader { index: 8, ..good },
+        // Base layer we do not have.
+        wire::HashRequestHeader {
+            base_layer: 1,
+            ..good
+        },
+        // More proof layers than the tree above the range.
+        wire::HashRequestHeader {
+            proof_layers: 3,
+            ..good
+        },
+    ];
+    for header in cases {
+        assert!(
+            matches!(query_hashes(&shared, header), wire::Message::HashReject(_)),
+            "expected a reject for {header:?}"
+        );
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn hash_request_is_rejected_without_a_known_layer() {
+    // No piece layers and nothing recorded: nothing can be proven.
+    let (shared, directory, _data, hashes) = serving_shared("unknown", 8, false);
+    let header = wire::HashRequestHeader {
+        pieces_root: metadata::merkle_root_v2(&hashes),
+        base_layer: 0,
+        index: 0,
+        length: 2,
+        proof_layers: 2,
+    };
+    assert!(matches!(
+        query_hashes(&shared, header),
+        wire::Message::HashReject(_)
+    ));
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn verified_reply_hashes_are_recorded_for_later_serving() {
+    let (shared, directory, _data, hashes) = serving_shared("learn", 8, true);
+    let header = wire::HashRequestHeader {
+        pieces_root: metadata::merkle_root_v2(&hashes),
+        base_layer: 0,
+        index: 2,
+        length: 2,
+        proof_layers: 2,
+    };
+    let wire::Message::Hashes { hashes: reply, .. } = query_hashes(&shared, header) else {
+        panic!("expected a hashes reply");
+    };
+    record_hash_reply(&shared, &header, &reply);
+    let recorded = shared.v2_leaves.as_ref().unwrap().lock().unwrap();
+    assert_eq!(recorded[2], Some(hashes[2]));
+    assert_eq!(recorded[3], Some(hashes[3]), "the sibling is proven too");
+    assert_eq!(recorded[4], None);
+    drop(recorded);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn recorded_piece_hashes_can_be_served() {
+    // A magnet download has no piece layers, but hashes recorded as pieces
+    // arrive are enough to answer requests covering them.
+    let (shared, directory, _data, hashes) = serving_shared("recorded", 8, false);
+    {
+        let mut recorded = shared.v2_leaves.as_ref().unwrap().lock().unwrap();
+        for (slot, hash) in recorded.iter_mut().zip(&hashes) {
+            *slot = Some(*hash);
+        }
+    }
+    let header = wire::HashRequestHeader {
+        pieces_root: metadata::merkle_root_v2(&hashes),
+        base_layer: 0,
+        index: 0,
+        length: 2,
+        proof_layers: 2,
+    };
+    assert!(matches!(
+        query_hashes(&shared, header),
+        wire::Message::Hashes { .. }
+    ));
+    std::fs::remove_dir_all(directory).unwrap();
+}
