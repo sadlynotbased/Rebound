@@ -25,11 +25,12 @@ pub(super) fn parse_tracker_body_with(
         });
     }
 
-    let interval = value
-        .get("interval")
-        .and_then(Value::as_int)
-        .filter(|interval| *interval >= 0)
-        .unwrap_or(1800) as u32;
+    let interval = match value.get("interval").and_then(Value::as_int) {
+        // Saturate instead of truncating: a huge interval must not wrap to a
+        // tiny one, which would make the client re-announce in a tight loop.
+        Some(interval) if interval >= 0 => u32::try_from(interval).unwrap_or(u32::MAX),
+        _ => 1800,
+    };
     let complete = value
         .get("complete")
         .and_then(Value::as_int)

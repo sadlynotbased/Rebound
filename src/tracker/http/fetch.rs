@@ -94,11 +94,16 @@ pub(super) fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, TrackerError> {
         if size == 0 {
             break;
         }
-        if data.len() < size + 2 {
+        // The chunk is `size` bytes plus a trailing CRLF; compute the total
+        // with checked arithmetic so a malicious size cannot overflow.
+        let end = size
+            .checked_add(2)
+            .ok_or_else(|| TrackerError::Malformed("chunk size overflow".to_string()))?;
+        if data.len() < end {
             return Err(TrackerError::Malformed("truncated chunk".to_string()));
         }
         out.extend_from_slice(&data[..size]);
-        data = &data[size + 2..];
+        data = &data[end..];
     }
     Ok(out)
 }

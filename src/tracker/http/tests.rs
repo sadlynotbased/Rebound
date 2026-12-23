@@ -319,6 +319,18 @@ fn parses_retry_never() {
 }
 
 #[test]
+fn clamps_an_oversized_interval() {
+    // A value above u32::MAX must not wrap to a tiny interval (0 would make
+    // the client re-announce in a tight loop).
+    let body = bencode::encode_to_vec(&Value::dict([
+        ("interval", Value::int(0x1_0000_0000)),
+        ("peers", Value::bytes(Vec::new())),
+    ]));
+    let response = parse_tracker_body(&body).unwrap();
+    assert_eq!(response.interval, u32::MAX);
+}
+
+#[test]
 fn parses_warning_message() {
     let body = bencode::encode_to_vec(&Value::dict([
         ("interval", Value::int(900)),
@@ -399,6 +411,13 @@ fn parses_http_response() {
 fn decodes_chunked_bodies() {
     let chunked = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
     assert_eq!(decode_chunked(chunked).unwrap(), b"hello world");
+}
+
+#[test]
+fn rejects_an_overflowing_chunk_size() {
+    // `size + 2` used to overflow (and panic) for a chunk size near usize::MAX.
+    let chunked = b"ffffffffffffffff\r\n";
+    assert!(decode_chunked(chunked).is_err());
 }
 
 fn scrape_body(entries: Vec<(Vec<u8>, Value)>) -> Vec<u8> {
