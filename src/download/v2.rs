@@ -300,8 +300,19 @@ pub(super) fn verify_v2_piece(
 pub(super) const MAX_HASH_REQUEST_LENGTH: u32 = 512;
 /// Most proof layers served; deeper requests are rejected to bound the work.
 pub(super) const MAX_HASH_PROOF_LAYERS: u32 = 32;
-/// Most hashes folded into uncle hashes while answering one request.
-pub(super) const MAX_HASH_PROOF_WORK: usize = 1 << 16;
+/// Most hashes folded while answering one request, counted at the source
+/// layer (16 KiB leaves for requests below the piece layer, piece hashes at or
+/// above it).
+///
+/// BEP 52 caps `length` at 512 and a real file's tree is at most a few dozen
+/// layers tall, so any honest request is far below this. The cap only rejects
+/// genuinely abusive ranges: at two million hashes it is 32 times the old
+/// limit, allows proofs that reach deep into a multi-million-piece tree, and
+/// still keeps one request to roughly a minute of hashing at worst (and a
+/// correspondingly bounded amount of disk reading). Folded hashes are dropped
+/// as they are computed, so this is a CPU/IO bound and does not consume a
+/// peer's memory share from `resources`.
+pub(super) const MAX_HASH_PROOF_WORK: usize = 1 << 21;
 
 /// One file's piece layer viewed as the leaves of its hash tree.
 struct PieceLayer<'a> {
@@ -447,10 +458,13 @@ impl DiskLeaves<'_, '_> {
 
 /// Validate the parts of a hash request shared by every layer.
 ///
+/// `width` is the node count of the requested layer and `height` the number of
+/// layers above it.
+///
 /// Returns `(index, length, depth, uncles)`, where `uncles` is the number of
 /// proof hashes the reply appends: BEP 52 omits the first `log2(length) - 1`
 /// proof layers because the requested hashes already contain them.
-fn hash_geometry(
+fn hash_shape(
     header: &wire::HashRequestHeader,
     width: usize,
     height: u32,
@@ -476,24 +490,29 @@ fn hash_geometry(
     } else {
         0
     };
-    // Uncle `j` folds 2^(depth + j) hashes, so this bounds the whole reply.
     if uncles >= usize::BITS as usize {
-        return None;
-    }
-    let work = length.checked_mul((1usize << uncles).checked_sub(1)?)?;
-    if work > MAX_HASH_PROOF_WORK {
         return None;
     }
     Some((index, length, depth, uncles))
 }
 
+/// Hashes folded by a reply whose source layer is `scale` layers below the
+/// requested one: the range itself plus every uncle, `length * 2^uncles`.
+fn hash_work(length: usize, uncles: usize, scale: u32) -> Option<usize> {
+    length
+        .checked_mul(1usize.checked_shl(uncles as u32)?)?
+        .checked_mul(1usize.checked_shl(scale)?)
+}
+
 /// Build the `hashes` payload answering `header`, or `None` for a reject.
 ///
 /// The tree is the file's Merkle tree: [`V2Piece`] maps the pieces root onto
-/// its base layers and padded width. Requests are served for the piece layer
-/// (from the `.torrent` piece layers or hashes recorded during the download)
-/// and for the 16 KiB leaf layer (from piece data on disk). Only well-formed
-/// requests over a layer we know, and whose proof work is bounded, are served.
+/// its base layers and padded width. Any layer can be requested. Above the
+/// piece layer the nodes are derived from the piece hashes (the `.torrent`
+/// piece layers or hashes recorded during the download); below it they are
+/// derived from piece data on disk, reusing piece hashes for uncles that reach
+/// the piece layer. Only well-formed requests over a layer we know, and whose
+/// proof work is bounded, are served.
 ///
 /// Following BEP 52, `length` must be a power of two of at least two, `index`
 /// must be a multiple of `length`, the range must fit the layer, and the
@@ -518,28 +537,27 @@ pub(super) fn hash_reply(
                     .map(|entry| (index, entry))
             })?;
     let piece_layer_base = entry.leaves.trailing_zeros();
-    if header.base_layer == piece_layer_base {
-        if let Some(reply) = piece_layer_reply(shared, entry, header) {
+    if header.base_layer >= piece_layer_base {
+        if let Some(reply) = upper_layer_reply(shared, entry, header) {
             return Some(reply);
         }
         // When the piece layer is the leaf layer (16 KiB pieces) a magnet
         // download may not have recorded every piece hash yet; fall back to
         // the data on disk for the pieces we do have.
-        if piece_layer_base != 0 {
+        if header.base_layer != 0 {
             return None;
         }
     }
-    if header.base_layer == 0 {
-        // Pieces of one file are contiguous in the torrent.
-        let anchor = torrent_index.checked_sub(entry.file_piece)?;
-        leaf_layer_reply(shared, entry, anchor, header)
-    } else {
-        None
-    }
+    // Pieces of one file are contiguous in the torrent.
+    let anchor = torrent_index.checked_sub(entry.file_piece)?;
+    lower_layer_reply(shared, entry, anchor, header)
 }
 
-/// Answer a request for hashes from the file's piece layer.
-fn piece_layer_reply(
+/// Answer a request for a layer at or above the piece layer.
+///
+/// `offset` is how many layers the request sits above the piece layer, so one
+/// requested node covers `2^offset` piece hashes.
+fn upper_layer_reply(
     shared: &Shared,
     entry: &V2Piece,
     header: &wire::HashRequestHeader,
@@ -548,46 +566,95 @@ fn piece_layer_reply(
     if entry.layer_size <= 1 {
         return None;
     }
-    let height = entry.layer_nodes.trailing_zeros();
-    let (index, length, depth, uncles) = hash_geometry(header, entry.layer_nodes, height)?;
+    let piece_layer_base = entry.leaves.trailing_zeros();
+    let offset = header.base_layer.checked_sub(piece_layer_base)?;
+    let layer_height = entry.layer_nodes.trailing_zeros();
+    if offset >= layer_height {
+        return None;
+    }
+    let width = entry.layer_nodes.checked_shr(offset)?;
+    let height_above = layer_height - offset;
+    let (index, length, depth, uncles) = hash_shape(header, width, height_above)?;
+    if hash_work(length, uncles, offset)? > MAX_HASH_PROOF_WORK {
+        return None;
+    }
     let layer = piece_layer(shared, entry)?;
-    let mut hashes = layer.range(index, length)?;
+    let unit = 1usize.checked_shl(offset)?;
+    let mut hashes = Vec::with_capacity(length + uncles);
+    for position in index..index.checked_add(length)? {
+        hashes.push(layer.subtree(position.checked_shl(offset)?, unit)?);
+    }
     for j in 0..uncles {
         let shift = depth as usize + j;
-        if shift >= usize::BITS as usize {
+        let total_shift = shift.checked_add(offset as usize)?;
+        if total_shift >= usize::BITS as usize {
             return None;
         }
-        let shift = shift as u32;
-        let node = index.checked_shr(shift)?;
-        let start = (node ^ 1).checked_shl(shift)?;
-        hashes.push(layer.subtree(start, 1usize << shift)?);
+        let node = index.checked_shr(shift as u32)?;
+        let sibling = node ^ 1;
+        hashes.push(layer.subtree(
+            sibling.checked_shl(total_shift as u32)?,
+            1usize << total_shift,
+        )?);
     }
     Some(hashes)
 }
 
-/// Answer a request for hashes from the 16 KiB leaf layer.
+/// Answer a request for a layer below the piece layer (including the 16 KiB
+/// leaf layer).
 ///
 /// The requested range and every uncle below the piece layer are computed from
 /// the stored piece data; uncles at or above the piece layer reuse the piece
 /// hashes, so a proof towards the root does not need data from every piece.
 /// The request is rejected when any needed piece is missing or any needed
 /// piece hash is unknown.
-fn leaf_layer_reply(
+fn lower_layer_reply(
     shared: &Shared,
     entry: &V2Piece,
     anchor: usize,
     header: &wire::HashRequestHeader,
 ) -> Option<Vec<[u8; 32]>> {
     let piece_layer_base = entry.leaves.trailing_zeros();
-    let height = piece_layer_base.checked_add(entry.layer_nodes.trailing_zeros())?;
+    let base = header.base_layer;
+    // This path only sources nodes from disk, which is at or below the piece
+    // layer. `base == piece_layer_base` is allowed for the leaf-layer fallback
+    // when 16 KiB pieces make both layers the same.
+    if base > piece_layer_base {
+        return None;
+    }
+    let total_height = piece_layer_base.checked_add(entry.layer_nodes.trailing_zeros())?;
     let leaves_width = entry.layer_nodes.checked_mul(entry.leaves)?;
-    let (index, length, depth, uncles) = hash_geometry(header, leaves_width, height)?;
+    let width = leaves_width.checked_shr(base)?;
+    let height_above = total_height.checked_sub(base)?;
+    let (index, length, depth, uncles) = hash_shape(header, width, height_above)?;
+
+    // Count the real source hashes: the range is leaf hashes at this layer,
+    // while an uncle below the piece layer folds leaves and one at or above it
+    // folds piece hashes. Estimating every uncle at leaf scale would reject
+    // honest deep proofs near the piece layer.
+    let mut work = length.checked_shl(base)?;
+    for j in 0..uncles {
+        let total_shift = base as usize + depth as usize + j;
+        if total_shift >= usize::BITS as usize {
+            return None;
+        }
+        let cost = if total_shift < piece_layer_base as usize {
+            1usize << total_shift
+        } else {
+            1usize << (total_shift - piece_layer_base as usize)
+        };
+        work = work.checked_add(cost)?;
+    }
+    if work > MAX_HASH_PROOF_WORK {
+        return None;
+    }
 
     // Piece hashes are only needed for uncle subtrees at or above that layer.
-    let reaches_piece_layer = (depth as usize)
-        .checked_add(uncles)?
-        .checked_sub(1)
-        .is_some_and(|top| top >= piece_layer_base as usize);
+    let reaches_piece_layer = uncles > 0
+        && (depth as usize)
+            .checked_add(uncles - 1)?
+            .checked_add(base as usize)
+            .is_some_and(|top| top >= piece_layer_base as usize);
     let layer = if reaches_piece_layer {
         Some(piece_layer(shared, entry)?)
     } else {
@@ -603,24 +670,31 @@ fn leaf_layer_reply(
         storage: &mut storage,
         buffer: Vec::new(),
     };
+    let unit = 1usize.checked_shl(base)?;
     let mut hashes = Vec::with_capacity(length + uncles);
     for position in index..index.checked_add(length)? {
-        hashes.push(leaves.hash(position)?);
+        hashes.push(leaves.subtree(position.checked_shl(base)?, unit)?);
     }
     for j in 0..uncles {
         let shift = depth as usize + j;
-        if shift >= usize::BITS as usize {
+        let total_shift = shift.checked_add(base as usize)?;
+        if total_shift >= usize::BITS as usize {
             return None;
         }
-        let shift32 = shift as u32;
-        let node = index.checked_shr(shift32)?;
-        let start = (node ^ 1).checked_shl(shift32)?;
-        let width = 1usize << shift;
-        let hash = if shift < piece_layer_base as usize {
-            leaves.subtree(start, width)?
+        let node = index.checked_shr(shift as u32)?;
+        let sibling = node ^ 1;
+        let hash = if total_shift < piece_layer_base as usize {
+            leaves.subtree(
+                sibling.checked_shl(total_shift as u32)?,
+                1usize << total_shift,
+            )?
         } else {
+            let piece_shift = total_shift - piece_layer_base as usize;
             let layer = layer.as_ref()?;
-            layer.subtree(start >> piece_layer_base, width >> piece_layer_base)?
+            layer.subtree(
+                sibling.checked_shl(piece_shift as u32)?,
+                1usize << piece_shift,
+            )?
         };
         hashes.push(hash);
     }
