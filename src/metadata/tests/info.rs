@@ -110,6 +110,24 @@ fn rejects_unsafe_paths() {
 }
 
 #[test]
+fn rejects_a_total_length_overflow() {
+    let huge = Value::dict([
+        ("length", Value::int(i64::MAX)),
+        ("path", Value::list(vec![Value::text("a")])),
+    ]);
+    let value = Value::dict([
+        ("name", Value::text("folder")),
+        ("piece length", Value::int(16)),
+        ("pieces", Value::bytes(vec![0u8; 20])),
+        ("files", Value::list(vec![huge.clone(), huge.clone(), huge])),
+    ]);
+    assert!(matches!(
+        parse_info(&bencode::encode_to_vec(&value)),
+        Err(MetadataError::Inconsistent(_))
+    ));
+}
+
+#[test]
 fn rejects_piece_count_mismatch() {
     let encoded = bencode::encode_to_vec(&info_dict(100, 32, 2));
     assert!(matches!(

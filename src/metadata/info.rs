@@ -112,7 +112,10 @@ pub fn parse_info_with_leaves(
         return Err(MetadataError::Missing("length or files"));
     };
 
-    let total_length: u64 = files.iter().map(|file| file.length).sum();
+    let total_length = files
+        .iter()
+        .try_fold(0u64, |sum, file| sum.checked_add(file.length))
+        .ok_or(MetadataError::Inconsistent("total length overflows"))?;
     let piece_count = total_length.div_ceil(piece_length);
     let pieces = if v1 {
         let pieces_bytes = value
@@ -366,14 +369,16 @@ fn aligned_files(files: &[V2FileEntry], piece_length: u64) -> Vec<FileEntry> {
                 length: padding,
                 padding: true,
             });
-            offset += padding;
+            // Saturate: the caller rejects an overflowing total length, but
+            // this intermediate sum must not panic first.
+            offset = offset.saturating_add(padding);
         }
         entries.push(FileEntry {
             path: file.path.clone(),
             length: file.length,
             padding: false,
         });
-        offset += file.length;
+        offset = offset.saturating_add(file.length);
     }
     entries
 }

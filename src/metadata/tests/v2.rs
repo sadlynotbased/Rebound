@@ -45,6 +45,22 @@ fn parses_v2_file_tree_and_aligns_files() {
 }
 
 #[test]
+fn rejects_a_v2_total_length_overflow() {
+    let info = v2_info(
+        vec![
+            ("a.bin", v2_file(i64::MAX as u64, Some([1u8; 32]))),
+            ("b.bin", v2_file(i64::MAX as u64, Some([2u8; 32]))),
+            ("c.bin", v2_file(i64::MAX as u64, Some([3u8; 32]))),
+        ],
+        16384,
+    );
+    assert!(matches!(
+        parse_info(&bencode::encode_to_vec(&info)),
+        Err(MetadataError::Inconsistent(_))
+    ));
+}
+
+#[test]
 fn rejects_v2_piece_lengths_below_16k_or_not_a_power_of_two() {
     for piece_length in [8192u64, 24576, 49152] {
         let encoded = bencode::encode_to_vec(&v2_info(
