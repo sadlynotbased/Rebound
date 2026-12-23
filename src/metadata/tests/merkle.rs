@@ -98,6 +98,42 @@ fn merkle_root_follows_the_bep30_tree() {
 }
 
 #[test]
+fn bep30_merkle_path_is_hand_computable() {
+    let join = |left: [u8; 20], right: [u8; 20]| {
+        let mut pair = [0u8; 40];
+        pair[..20].copy_from_slice(&left);
+        pair[20..].copy_from_slice(&right);
+        sha1::sha1(&pair)
+    };
+    let a = sha1::sha1(b"a");
+    let b = sha1::sha1(b"b");
+    let c = sha1::sha1(b"c");
+    let d = sha1::sha1(b"d");
+    let leaves = [a, b, c, d];
+    let ab = join(a, b);
+    let cd = join(c, d);
+    let root = join(ab, cd);
+
+    // Leaf offsets are 3..=6, so piece 1 (offset 4) proves with its sibling
+    // a (offset 3), the uncle cd (offset 2) and the root (offset 0).
+    assert_eq!(
+        crate::metadata::merkle::merkle_path(&leaves, 1).unwrap(),
+        vec![(4, b), (3, a), (2, cd), (0, root)]
+    );
+    // Piece 2 is the mirror image: own hash 5, sibling d at 6, uncle ab at 1.
+    assert_eq!(
+        crate::metadata::merkle::merkle_path(&leaves, 2).unwrap(),
+        vec![(5, c), (6, d), (1, ab), (0, root)]
+    );
+    // A single leaf is its own root, so the list is just that leaf.
+    assert_eq!(
+        crate::metadata::merkle::merkle_path(&[a], 0).unwrap(),
+        vec![(0, a)]
+    );
+    assert_eq!(crate::metadata::merkle::merkle_path(&leaves, 4), None);
+}
+
+#[test]
 fn v2_merkle_root_pads_with_zero_hashes() {
     let a = sha256(b"a");
     let b = sha256(b"b");

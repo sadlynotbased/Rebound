@@ -2,6 +2,7 @@ use super::*;
 use crate::bencode::Value;
 use crate::metadata::FileEntry;
 
+mod hashpiece;
 mod holepunch;
 mod merkle;
 mod tracker;
