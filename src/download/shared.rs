@@ -72,11 +72,6 @@ impl Shared {
                     return false;
                 }
             }
-            if let Some(recorded) = &self.v2_leaves {
-                if let Some(slot) = recorded.lock().unwrap().get_mut(index as usize) {
-                    *slot = Some(computed);
-                }
-            }
             if self.v2_only {
                 return true;
             }
@@ -283,6 +278,18 @@ impl Shared {
                 .unwrap()
                 .write_at(piece as u64 * self.piece_length, data)?;
             have.set(piece as usize);
+            // Record the Merkle leaf only for the copy that is actually kept.
+            // A duplicate download in endgame can finish later with different
+            // bytes; recording it in `verify_piece` would overwrite the hash of
+            // the accepted piece and make the final root check fail.
+            if let Some(entry) = self.v2_pieces.get(piece as usize).and_then(Option::as_ref) {
+                if let Some(recorded) = &self.v2_leaves {
+                    let computed = entry.compute(data);
+                    if let Some(slot) = recorded.lock().unwrap().get_mut(piece as usize) {
+                        *slot = Some(computed);
+                    }
+                }
+            }
             if self.wanted.get(piece as usize) {
                 // Saturating: a piece that was never counted must not wrap.
                 let _ =

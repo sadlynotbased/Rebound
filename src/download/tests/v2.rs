@@ -46,6 +46,27 @@ fn hybrid_pieces_must_match_both_the_v1_hash_and_the_v2_tree() {
 }
 
 #[test]
+fn a_late_duplicate_piece_does_not_overwrite_the_recorded_leaf() {
+    let fixture = v2_fixture("stale-leaf", 2, &[true, true]);
+    let good = fixture.data[0].clone();
+    let mut corrupt = good.clone();
+    corrupt[0] ^= 0xff;
+
+    // The good copy arrives and is accepted first.
+    assert!(fixture.shared.verify_piece(0, &good));
+    fixture.shared.complete_piece(0, &good).unwrap();
+
+    // Endgame hands the same piece out again; a corrupt duplicate finishes
+    // later. It must not replace the recorded hash of the accepted copy.
+    assert!(fixture.shared.verify_piece(0, &corrupt));
+    fixture.shared.complete_piece(0, &corrupt).unwrap();
+
+    let recorded = fixture.shared.v2_leaves.as_ref().unwrap().lock().unwrap()[0];
+    assert_eq!(recorded, Some(fixture.hashes[0]));
+    std::fs::remove_dir_all(&fixture.directory).unwrap();
+}
+
+#[test]
 fn v2_only_uses_the_truncated_hash_for_discovery() {
     let full = [0x5au8; 32];
     let truncated = handshake::truncate_sha256(&full);
