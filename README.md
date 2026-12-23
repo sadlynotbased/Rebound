@@ -85,10 +85,10 @@ Implemented: 3 (core), 5-12, 14-17, 19-24, 26, 27, 29-35, 38-51, 53-55.
 
 Not applicable: 18 (search-engine specification, no client protocol).
 
-Known depth limits: BEP 52's `hashpiece`/hash exchange is receive-side only and
-some v2 edge cases are best-effort; BEP 55 holepunch delivery is best-effort
-behind NAT; uTP interoperates with our own implementation but has not been
-verified against third-party uTP clients.
+Known depth limits: some v2 edge cases are best-effort, and BEP 55 holepunch
+is best-effort behind NAT (the peer's public endpoint is not always known).
+uTP was verified against libtorrent (qBittorrent) for outgoing connections.
+See `VERIFICATION.md` for what has and has not been tested.
 
 ## Tests
 
