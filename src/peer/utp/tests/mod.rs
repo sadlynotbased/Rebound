@@ -1,5 +1,7 @@
 //! Tests for the uTP codec, sequence arithmetic and loopback transport.
 
+mod congestion;
+
 use super::seq::seq_before;
 use super::*;
 use std::io::{Read, Write};
