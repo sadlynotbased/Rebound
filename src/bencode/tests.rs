@@ -81,6 +81,19 @@ fn field_bytes_borrows_the_raw_value() {
 }
 
 #[test]
+fn field_span_agrees_with_decode_on_duplicate_keys() {
+    // `decode` keeps the last duplicate key, so the raw span must be the last
+    // one too: torrent parsing takes the info hash from the span but the
+    // metadata from the decoded value.
+    let data = b"d4:infoi1e4:infoi2ee";
+    assert_eq!(
+        decode(data).unwrap().get("info").and_then(Value::as_int),
+        Some(2)
+    );
+    assert_eq!(field_bytes(data, "info").unwrap(), Some(b"i2e".as_slice()));
+}
+
+#[test]
 fn depth_limit() {
     let deep = format!("{}e", "l".repeat(MAX_DEPTH + 5));
     assert_eq!(decode(deep.as_bytes()), Err(Error::TooDeep));

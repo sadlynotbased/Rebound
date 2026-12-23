@@ -117,15 +117,19 @@ pub fn field_span(data: &[u8], key: &str) -> Result<Option<(usize, usize)>, Erro
         None => return Err(Error::UnexpectedEof),
     }
     let mut position = 1;
+    let mut span = None;
     while data.get(position) != Some(&b'e') {
         let name = parse_bytes(data, &mut position)?;
         let start = position;
         parse_value(data, &mut position, 0)?;
         if name == key.as_bytes() {
-            return Ok(Some((start, position)));
+            // Keep the last occurrence: `decode` stores dictionaries in a map,
+            // so a later duplicate key overwrites an earlier one. Returning
+            // the first span would then disagree with the decoded value.
+            span = Some((start, position));
         }
     }
-    Ok(None)
+    Ok(span)
 }
 
 /// Borrow the raw bytes of a top-level dictionary field.
