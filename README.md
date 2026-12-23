@@ -81,7 +81,7 @@ is fetched from many peers in parallel and the first success wins.
 
 ## BEP coverage
 
-Implemented: 3 (core), 5-12, 14-17, 19-24, 26, 27, 29-35, 38-51, 53-55.
+Implemented: 3 (core), 5-12, 14-17, 19-24, 26-36, 38-55.
 
 Not applicable: 18 (search-engine specification, no client protocol).
 
