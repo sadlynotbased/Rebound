@@ -24,6 +24,8 @@ pub use listener::UtpListener;
 pub use packet::{Packet, PacketType, MTU};
 pub use stream::{UtpStream, UtpWriter};
 
+use std::net::SocketAddr;
+use std::sync::mpsc::SyncSender;
 use std::time::Duration;
 
 /// Advertised receive buffer.
@@ -34,6 +36,30 @@ const POLL: Duration = Duration::from_millis(10);
 const OUTGOING_QUEUE: usize = 64;
 /// Data chunks buffered from a driver before the reader must consume them.
 const DELIVERY_QUEUE: usize = 1024;
+
+/// Commands a stream or writer sends to its own driver thread.
+pub(super) enum Command {
+    /// Send uTP SYN probes from this connection's socket to `target`, at most
+    /// `probes` of them, then report how many were sent.
+    Punch {
+        target: SocketAddr,
+        probes: u32,
+        reply: SyncSender<u32>,
+    },
+}
+
+/// Hard cap on punch probes per request, enforced independently by the
+/// driver so a caller cannot flood a target through the connection's socket.
+pub(super) const MAX_PUNCH_PROBES: u32 = 8;
+
+/// Slots in the stream-to-driver command channel.
+const COMMAND_QUEUE: usize = 4;
+
+/// How long a punch waits for its driver to service the request.
+///
+/// The driver polls its socket every [`POLL`], so this only fires when the
+/// driver is stuck or already gone.
+const PUNCH_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Microseconds since the Unix epoch, truncated to the uTP timestamp width.
 ///

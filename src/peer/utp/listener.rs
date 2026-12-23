@@ -4,7 +4,7 @@ use super::driver::Driver;
 use super::packet::{Packet, PacketType};
 use super::stream::UtpStream;
 use super::transport::Registry;
-use super::{micros, DELIVERY_QUEUE, OUTGOING_QUEUE, POLL, RECEIVE_WINDOW};
+use super::{micros, COMMAND_QUEUE, DELIVERY_QUEUE, OUTGOING_QUEUE, POLL, RECEIVE_WINDOW};
 use std::collections::HashMap;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
@@ -172,6 +172,7 @@ fn accept_syn(
     let _ = send_state(socket, from, send_id, syn.seq, 1);
 
     let (outgoing_tx, outgoing_rx) = mpsc::sync_channel(OUTGOING_QUEUE);
+    let (commands_tx, commands_rx) = mpsc::sync_channel(COMMAND_QUEUE);
     let (delivery_tx, delivery_rx) = mpsc::sync_channel(DELIVERY_QUEUE);
     let local_addr = socket.local_addr().unwrap_or(from);
     let driver = Driver::shared(
@@ -184,11 +185,20 @@ fn accept_syn(
         syn.seq,
         syn.window,
         outgoing_rx,
+        commands_rx,
         delivery_tx,
     );
     let shutdown = driver.shutdown();
     let handle = thread::spawn(move || driver.run());
-    let stream = UtpStream::new(delivery_rx, outgoing_tx, shutdown, handle, from, local_addr);
+    let stream = UtpStream::new(
+        delivery_rx,
+        outgoing_tx,
+        commands_tx,
+        shutdown,
+        handle,
+        from,
+        local_addr,
+    );
     // Dropping a stream nobody accepted stops its driver and frees the slot.
     let _ = accept.try_send(stream);
 }

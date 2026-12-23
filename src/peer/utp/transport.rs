@@ -54,6 +54,19 @@ impl Transport {
         }
     }
 
+    /// Send one datagram to an arbitrary endpoint from this connection's own
+    /// socket, keeping the local port (and therefore the NAT mapping) intact.
+    ///
+    /// Holepunch probes need exactly this: the endpoint advertised to the
+    /// peer is the one mapped for this socket, so a fresh socket would punch
+    /// a different mapping than the one the peer is told about.
+    pub(super) fn send_to(&self, bytes: &[u8], target: SocketAddr) -> io::Result<()> {
+        match self {
+            Transport::Connected(socket) => socket.send_to(bytes, target).map(|_| ()),
+            Transport::Shared { socket, .. } => socket.send_to(bytes, target).map(|_| ()),
+        }
+    }
+
     /// Drop this connection from the listener's routing table.
     pub(super) fn unregister(&self, recv_id: u16) {
         if let Transport::Shared { registry, .. } = self {

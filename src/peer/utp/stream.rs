@@ -2,7 +2,10 @@
 
 use super::driver::{Driver, Incoming};
 use super::packet::{Packet, PacketType};
-use super::{micros, DELIVERY_QUEUE, OUTGOING_QUEUE, POLL, RECEIVE_WINDOW};
+use super::{
+    micros, Command, COMMAND_QUEUE, DELIVERY_QUEUE, MAX_PUNCH_PROBES, OUTGOING_QUEUE, POLL,
+    PUNCH_TIMEOUT, RECEIVE_WINDOW,
+};
 use crate::util;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, UdpSocket};
@@ -42,6 +45,7 @@ impl WriteGate {
 pub struct UtpStream {
     incoming: Receiver<Incoming>,
     outgoing: SyncSender<Vec<u8>>,
+    commands: SyncSender<Command>,
     pending: Vec<u8>,
     pending_offset: usize,
     shutdown: Arc<AtomicBool>,
@@ -60,10 +64,22 @@ pub struct UtpStream {
 #[derive(Clone)]
 pub struct UtpWriter {
     outgoing: SyncSender<Vec<u8>>,
+    commands: SyncSender<Command>,
     gate: Arc<WriteGate>,
 }
 
 impl UtpWriter {
+    /// Send bounded uTP SYN punch probes from the connection's own socket.
+    ///
+    /// Returns how many probes were sent. This is the holepunching primitive:
+    /// the probes must leave from the local port the NAT has already mapped
+    /// for this connection, so binding a fresh socket would punch a different
+    /// mapping than the endpoint the peer was told about. `probes` is capped
+    /// at 8; an unusable target sends nothing.
+    pub fn punch(&self, target: SocketAddr, probes: u32) -> io::Result<u32> {
+        punch(&self.commands, target, probes)
+    }
+
     /// Whether the connection's reader is currently waiting for data.
     ///
     /// This is the same state [`write_if_idle`](Self::write_if_idle) checks,
@@ -119,6 +135,7 @@ impl UtpStream {
     pub(super) fn new(
         incoming: Receiver<Incoming>,
         outgoing: SyncSender<Vec<u8>>,
+        commands: SyncSender<Command>,
         shutdown: Arc<AtomicBool>,
         driver: thread::JoinHandle<()>,
         peer_addr: SocketAddr,
@@ -127,6 +144,7 @@ impl UtpStream {
         Self {
             incoming,
             outgoing,
+            commands,
             pending: Vec::new(),
             pending_offset: 0,
             shutdown,
@@ -189,6 +207,7 @@ impl UtpStream {
         socket.set_read_timeout(Some(POLL))?;
 
         let (outgoing_tx, outgoing_rx) = mpsc::sync_channel(OUTGOING_QUEUE);
+        let (commands_tx, commands_rx) = mpsc::sync_channel(COMMAND_QUEUE);
         let (incoming_tx, incoming_rx) = mpsc::sync_channel(DELIVERY_QUEUE);
         let driver = Driver::connected(
             socket,
@@ -197,6 +216,7 @@ impl UtpStream {
             peer_seq,
             peer_window,
             outgoing_rx,
+            commands_rx,
             incoming_tx,
         );
         let shutdown = driver.shutdown();
@@ -205,6 +225,7 @@ impl UtpStream {
         Ok(UtpStream::new(
             incoming_rx,
             outgoing_tx,
+            commands_tx,
             shutdown,
             handle,
             peer,
@@ -222,10 +243,18 @@ impl UtpStream {
         self.local_addr
     }
 
+    /// Send bounded uTP SYN punch probes from this connection's own socket.
+    ///
+    /// See [`UtpWriter::punch`].
+    pub fn punch(&self, target: SocketAddr, probes: u32) -> io::Result<u32> {
+        punch(&self.commands, target, probes)
+    }
+
     /// A cloneable write half that works while this stream is reading.
     pub fn writer(&self) -> UtpWriter {
         UtpWriter {
             outgoing: self.outgoing.clone(),
+            commands: self.commands.clone(),
             gate: Arc::clone(&self.gate),
         }
     }
@@ -309,6 +338,26 @@ impl Write for UtpStream {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
+}
+
+/// Ask a driver to punch towards `target`, bounded in probe count and wait.
+fn punch(commands: &SyncSender<Command>, target: SocketAddr, probes: u32) -> io::Result<u32> {
+    let probes = probes.min(MAX_PUNCH_PROBES);
+    if probes == 0 || target.port() == 0 || target.ip().is_unspecified() {
+        return Ok(0);
+    }
+    let (reply, answer) = mpsc::sync_channel(1);
+    commands
+        .send(Command::Punch {
+            target,
+            probes,
+            reply,
+        })
+        .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "uTP connection closed"))?;
+    // The driver polls every POLL, so this is bounded even if it is busy.
+    answer
+        .recv_timeout(PUNCH_TIMEOUT)
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "uTP driver did not service punch"))
 }
 
 impl Drop for UtpStream {

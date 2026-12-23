@@ -177,6 +177,16 @@ pub(super) fn handle_holepunch(
     let Some(id) = peer_holepunch_id else {
         return Ok(());
     };
+    // A uTP connection knows the UDP endpoint it is using, which is the one
+    // its NAT mapping belongs to and therefore the meaningful address for
+    // self-detection. The address a peer observes for us is only visible to
+    // that peer; the source endpoint of the connection (`remote`) is what the
+    // rendezvous Connect message advertises for the initiator, as BEP 55
+    // intends.
+    let own_endpoint = match stream {
+        PeerStream::Utp(utp) => Some(utp.local_addr()),
+        _ => own_endpoint,
+    };
     match message {
         HolepunchMessage::Rendezvous { address } => {
             let target = pool.holepunch_target(address);
@@ -206,7 +216,7 @@ pub(super) fn handle_holepunch(
             if address.port() == 0 || pool.is_connected(address) {
                 return Ok(());
             }
-            if try_holepunch(address, pool) {
+            if try_holepunch(address, pool, stream) {
                 pool.add(address);
             }
         }
@@ -222,13 +232,21 @@ pub(super) const HOLEPUNCH_PROBES: u32 = 4;
 /// Time to wait for a reply to each probe.
 pub(super) const HOLEPUNCH_PROBE_WAIT: Duration = Duration::from_millis(150);
 
-/// Punch a UDP hole towards `address` and report whether the peer answered.
+/// Punch a UDP hole towards `address` and report whether it went out.
 ///
-/// The probes create the local NAT mapping; any reply proves the remote side
-/// has a mapping too, so the address is worth handing to the peer pool. The
-/// attempt is bounded by `probes * wait`.
-pub(super) fn try_holepunch(address: SocketAddr, pool: &PeerPool) -> bool {
-    if !punch_udp(address, HOLEPUNCH_PROBES, HOLEPUNCH_PROBE_WAIT) {
+/// A uTP connection punches from its own socket, so the NAT mapping that the
+/// rendezvous peer was told about is the one that carries the probes. Other
+/// transports have no shared socket and fall back to a fresh one. The attempt
+/// is bounded by the probe count (and, for the fallback, `probes * wait`).
+pub(super) fn try_holepunch(address: SocketAddr, pool: &PeerPool, stream: &PeerStream) -> bool {
+    let punched = match stream {
+        PeerStream::Utp(utp) => utp
+            .punch(address, HOLEPUNCH_PROBES)
+            .map(|sent| sent > 0)
+            .unwrap_or(false),
+        _ => punch_udp(address, HOLEPUNCH_PROBES, HOLEPUNCH_PROBE_WAIT),
+    };
+    if !punched {
         return false;
     }
     pool.note_punched(address);

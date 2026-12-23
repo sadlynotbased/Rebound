@@ -164,6 +164,33 @@ fn udp_holepunch_gives_up_without_a_reply() {
     assert!(!punch_udp(address, 1, Duration::from_millis(50)));
 }
 
+/// A uTP connection punches from its own socket, so the probes carry the
+/// port the peer was told about instead of a fresh ephemeral one.
+#[test]
+fn utp_holepunch_probes_come_from_the_connection_socket() {
+    let listener = utp::UtpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let client = utp::UtpStream::connect(listener.local_addr(), Duration::from_secs(5)).unwrap();
+    let server = listener.accept().unwrap();
+    let target = UdpSocket::bind("127.0.0.1:0").unwrap();
+    target
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let target_addr = target.local_addr().unwrap();
+    let local = client.local_addr();
+
+    let pool = PeerPool::new(&[], Duration::from_millis(10));
+    let stream = PeerStream::Utp(client);
+    assert!(try_holepunch(target_addr, &pool, &stream));
+
+    let mut buffer = [0u8; 2048];
+    let (_, from) = target.recv_from(&mut buffer).unwrap();
+    assert_eq!(from, local, "probe left from a different socket");
+    assert!(pool.punched.lock().unwrap().contains(&target_addr));
+
+    drop(server);
+    drop(stream);
+}
+
 #[test]
 fn holepunch_queue_reaches_a_registered_connection() {
     use extension::HolepunchMessage;
