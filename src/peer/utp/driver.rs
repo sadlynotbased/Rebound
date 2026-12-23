@@ -4,7 +4,7 @@ use super::congestion::Congestion;
 use super::packet::{Packet, PacketType, MTU};
 use super::seq::seq_before;
 use super::transport::{Registry, Transport};
-use super::{micros, OUTGOING_QUEUE, RECEIVE_WINDOW};
+use super::{micros, Command, MAX_PUNCH_PROBES, OUTGOING_QUEUE, RECEIVE_WINDOW};
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
@@ -51,6 +51,7 @@ pub(super) struct Driver {
     queue: VecDeque<Vec<u8>>,
     current: Vec<u8>,
     outgoing: Receiver<Vec<u8>>,
+    commands: Receiver<Command>,
     incoming: SyncSender<Incoming>,
     received: BTreeMap<u16, Vec<u8>>,
     buffered: usize,
@@ -61,6 +62,7 @@ pub(super) struct Driver {
 
 impl Driver {
     /// Driver for an outgoing connection over its own connected socket.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn connected(
         socket: UdpSocket,
         send_id: u16,
@@ -68,6 +70,7 @@ impl Driver {
         peer_seq: u16,
         peer_window: u32,
         outgoing: Receiver<Vec<u8>>,
+        commands: Receiver<Command>,
         incoming: SyncSender<Incoming>,
     ) -> Self {
         let mut driver = Self::new(
@@ -80,6 +83,7 @@ impl Driver {
             peer_seq.wrapping_sub(1),
             peer_window,
             outgoing,
+            commands,
             incoming,
         );
         // The first data packet is the baseline for this direction: since a
@@ -101,6 +105,7 @@ impl Driver {
         peer_seq: u16,
         peer_window: u32,
         outgoing: Receiver<Vec<u8>>,
+        commands: Receiver<Command>,
         incoming: SyncSender<Incoming>,
     ) -> Self {
         Self::new(
@@ -115,6 +120,7 @@ impl Driver {
             peer_seq,
             peer_window,
             outgoing,
+            commands,
             incoming,
         )
     }
@@ -127,6 +133,7 @@ impl Driver {
         initial_ack: u16,
         peer_window: u32,
         outgoing: Receiver<Vec<u8>>,
+        commands: Receiver<Command>,
         incoming: SyncSender<Incoming>,
     ) -> Self {
         Driver {
@@ -154,6 +161,7 @@ impl Driver {
             queue: VecDeque::new(),
             current: Vec::new(),
             outgoing,
+            commands,
             incoming,
             received: BTreeMap::new(),
             buffered: 0,
@@ -193,6 +201,7 @@ impl Driver {
                 Err(_) => break,
             }
 
+            self.service_commands();
             self.pull_outgoing();
             self.send_pending();
             self.check_timeouts();
@@ -203,6 +212,59 @@ impl Driver {
         }
         self.transport.unregister(self.recv_id);
         let _ = self.incoming.try_send(Incoming::Closed);
+    }
+
+    /// Run requests queued by the stream or writer, never blocking the loop.
+    fn service_commands(&mut self) {
+        while let Ok(command) = self.commands.try_recv() {
+            match command {
+                Command::Punch {
+                    target,
+                    probes,
+                    reply,
+                } => {
+                    let sent = self.send_punch_probes(target, probes);
+                    let _ = reply.try_send(sent);
+                }
+            }
+        }
+    }
+
+    /// Send uTP SYN probes to `target` from this connection's own socket.
+    ///
+    /// A SYN makes a uTP endpoint answer with STATE, which opens the NAT
+    /// mapping on both sides. The probes use a fresh connection id, so the
+    /// peer treats them as a new connection attempt, and the count is capped
+    /// here as well as in the stream API.
+    ///
+    /// Replies from `target` are not observed: an outgoing connection's
+    /// socket is connected to its peer, so the kernel drops datagrams from
+    /// anyone else. That is fine for punching, which only needs the mapping
+    /// opened, not a confirmed round trip.
+    fn send_punch_probes(&self, target: SocketAddr, probes: u32) -> u32 {
+        if target.port() == 0 || target.ip().is_unspecified() {
+            return 0;
+        }
+        let probe = Packet {
+            kind: PacketType::Syn,
+            connection_id: crate::util::random_u32() as u16,
+            timestamp: micros(),
+            timestamp_difference: 0,
+            window: 0,
+            seq: 1,
+            ack: 0,
+            sack: None,
+            payload: Vec::new(),
+        }
+        .encode();
+        let mut sent = 0;
+        for _ in 0..probes.min(MAX_PUNCH_PROBES) {
+            if self.transport.send_to(&probe, target).is_err() {
+                break;
+            }
+            sent += 1;
+        }
+        sent
     }
 
     fn pull_outgoing(&mut self) {

@@ -1,17 +1,24 @@
 //! LEDBAT congestion control for a uTP connection (BEP 29).
 //!
-//! The controller combines a delay-based window adjustment with TCP-like
-//! slow start and loss response:
+//! The controller mirrors libtorrent's `do_ledbat` (see its `utp_stream.cpp`)
+//! rather than the prose formula alone, because the details matter for
+//! fairness against TCP:
 //!
 //! * `base_delay` is the sliding minimum one-way delay over the last two
 //!   minutes. Subtracting it from the current sample removes the fixed
 //!   propagation and clock-offset component, leaving the queueing delay
 //!   (`our_delay`) that the controller reacts to.
-//! * While `our_delay` stays below the target and nothing was lost, the
-//!   window grows like TCP slow start.
-//! * Afterwards every ACK applies BEP 29's formula
-//!   `cwnd += MAX_CWND_INCREASE * delay_factor * window_factor`.
-//! * Loss or a timeout halves the window, as in TCP.
+//! * The window is kept in 16.16 fixed point bytes, so a gain smaller than
+//!   one byte per ACK is not rounded away.
+//! * The window is only adjusted when the sender is actually filling it
+//!   (`cwnd_saturated`). If the application is not pushing enough data to be
+//!   window-limited, an ACK says nothing about the path and growing the
+//!   window would just inflate it.
+//! * A delay sample above the target ends slow start and records half the
+//!   window in `ssthresh`.
+//! * Slow start adds `max(acked_bytes, linear_gain)`, mimicking TCP's
+//!   exponential ramp while never growing slower than LEDBAT would.
+//! * Loss or a timeout multiplies the window by a documented percentage.
 
 use super::packet::MTU;
 use std::collections::VecDeque;
@@ -47,16 +54,20 @@ pub(super) const MIN_CWND: u32 = 2 * MTU as u32;
 /// independent of what the peer advertises.
 const MAX_CWND: u32 = 8 << 20;
 
-/// Gain of the per-ACK LEDBAT adjustment, in bytes.
-///
-/// BEP 29 leaves `MAX_CWND_INCREASE_PACKETS_PER_RTT` to the implementation.
-/// With a full window `window_factor` is about 1, so one ACK below the target
-/// adds this many bytes and one ACK above it removes proportionally more. 32
-/// bytes is deliberately gentle: at a 100-packet window the roughly 100 ACKs
-/// per RTT add up to a few packets, while slow start handles the initial
-/// ramp-up. A large gain would make uTP compete aggressively with TCP, which
-/// is exactly what LEDBAT is meant to avoid.
-const MAX_CWND_INCREASE: f64 = 32.0;
+/// Fractional bits of the fixed-point window and gain arithmetic.
+const FRAC_BITS: u32 = 16;
+/// 1.0 in the fixed-point representation.
+const ONE: i64 = 1 << FRAC_BITS;
+
+/// libtorrent's default `utp_gain_factor`, applied to the product of the
+/// window and delay factors. It is dimensionless: with a full window
+/// (`window_factor == 1`) and zero queueing delay (`delay_factor == 1`) one
+/// ACK adds this many bytes to the window.
+const GAIN_FACTOR: i64 = 3000;
+
+/// Percentage of the window kept on loss or timeout, matching libtorrent's
+/// default `utp_loss_multiplier` of 50 (halve the window).
+const LOSS_MULTIPLIER: i64 = 50;
 
 /// Sliding-window minimum of one-way delay samples.
 ///
@@ -127,7 +138,10 @@ impl DelayWindow {
 
 /// The per-connection congestion window and its LEDBAT state.
 pub(super) struct Congestion {
-    cwnd: u32,
+    /// Congestion window in 16.16 fixed point bytes.
+    cwnd: i64,
+    /// Slow-start threshold in whole bytes; `0` means "no threshold yet".
+    ssthresh: u32,
     slow_start: bool,
     base_delay: DelayWindow,
     our_delay: u32,
@@ -136,15 +150,29 @@ pub(super) struct Congestion {
 impl Congestion {
     pub(super) fn new() -> Self {
         Self {
-            cwnd: INITIAL_CWND,
+            cwnd: (INITIAL_CWND as i64) << FRAC_BITS,
+            ssthresh: 0,
             slow_start: true,
             base_delay: DelayWindow::new(BASE_DELAY_WINDOW, MAX_DELAY_SAMPLES),
             our_delay: 0,
         }
     }
 
+    /// Current window in whole bytes.
     pub(super) fn cwnd(&self) -> u32 {
-        self.cwnd
+        (self.cwnd >> FRAC_BITS) as u32
+    }
+
+    /// Slow-start threshold in whole bytes (`0` until one is set).
+    #[cfg(test)]
+    pub(super) fn ssthresh(&self) -> u32 {
+        self.ssthresh
+    }
+
+    /// Whether the controller is still in slow start.
+    #[cfg(test)]
+    pub(super) fn is_slow_start(&self) -> bool {
+        self.slow_start
     }
 
     /// Feed a raw one-way delay sample (µs) observed at `now`.
@@ -156,29 +184,67 @@ impl Congestion {
         self.our_delay = sample.saturating_sub(base);
     }
 
-    /// Account for one ACKed packet; `acked` and `outstanding` are bytes.
+    /// Account for ACKed packets; `acked` and `outstanding` are bytes.
+    ///
+    /// `outstanding` is the number of bytes still in flight *after* the ACKed
+    /// packets were removed, as the driver tracks it in `cur_window`.
     pub(super) fn on_ack(&mut self, acked: u32, outstanding: u32) {
-        if self.our_delay >= TARGET_DELAY_US {
-            // The first delay signal ends slow start for good.
+        let acked = acked.max(1) as i64;
+        let target = TARGET_DELAY_US.max(1) as i64;
+        // Bytes in flight before this ACK; libtorrent's `prev_bytes_in_flight`.
+        let in_flight = (outstanding as i64).saturating_add(acked).max(1);
+        let cwnd_bytes = self.cwnd >> FRAC_BITS;
+
+        // Only steer the window when the sender is filling it. A starved
+        // sender's ACK does not reflect the path, so leave the window alone.
+        // Same test as libtorrent: no room for another MTU in the window.
+        let cwnd_saturated = outstanding as i64 + acked + MTU as i64 > cwnd_bytes;
+
+        let window_factor = (acked * ONE) / in_flight;
+        let delay_factor = (target - self.our_delay as i64) * ONE / target;
+
+        if self.our_delay >= TARGET_DELAY_US && self.slow_start {
+            // Delay over target ends slow start for good and remembers half
+            // the window so a later slow start stops earlier.
+            self.ssthresh = (cwnd_bytes / 2).max(1) as u32;
             self.slow_start = false;
         }
-        if self.slow_start {
-            // No congestion signal yet: grow like TCP slow start.
-            self.cwnd = self.cwnd.saturating_add(acked).min(MAX_CWND);
-            return;
-        }
 
-        let delay_factor =
-            (TARGET_DELAY_US as f64 - self.our_delay as f64) / TARGET_DELAY_US as f64;
-        let window_factor = outstanding as f64 / self.cwnd.max(1) as f64;
-        let gain = MAX_CWND_INCREASE * delay_factor * window_factor;
-        self.cwnd = ((self.cwnd as f64 + gain).round() as i64)
-            .clamp(MIN_CWND as i64, MAX_CWND as i64) as u32;
+        // 16.16 product, scaled by the gain factor.
+        let linear_gain = ((window_factor * delay_factor) >> FRAC_BITS) * GAIN_FACTOR;
+
+        let scaled_gain = if cwnd_saturated {
+            if self.slow_start {
+                let exponential_gain = acked * ONE;
+                if self.ssthresh != 0
+                    && ((self.cwnd + exponential_gain) >> FRAC_BITS) > self.ssthresh as i64
+                {
+                    // Growing exponentially would overshoot the threshold:
+                    // switch to LEDBAT's linear gain instead.
+                    self.slow_start = false;
+                    linear_gain
+                } else {
+                    exponential_gain.max(linear_gain)
+                }
+            } else {
+                linear_gain
+            }
+        } else {
+            0
+        };
+
+        let min_cwnd = (MIN_CWND as i64) << FRAC_BITS;
+        let max_cwnd = (MAX_CWND as i64) << FRAC_BITS;
+        self.cwnd = (self.cwnd + scaled_gain).clamp(min_cwnd, max_cwnd);
     }
 
-    /// A packet was lost or timed out: TCP-like multiplicative decrease.
+    /// A packet was lost or timed out: multiplicative decrease.
     pub(super) fn on_loss(&mut self) {
-        self.slow_start = false;
-        self.cwnd = (self.cwnd / 2).max(MIN_CWND);
+        self.cwnd = (self.cwnd * LOSS_MULTIPLIER / 100).max((MIN_CWND as i64) << FRAC_BITS);
+        if self.slow_start {
+            // Same order as libtorrent: threshold is half the *reduced* window.
+            self.ssthresh = ((self.cwnd >> FRAC_BITS) as u32).max(1);
+            self.slow_start = false;
+        }
     }
 }
