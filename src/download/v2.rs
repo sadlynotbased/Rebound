@@ -58,21 +58,23 @@ impl V2Piece {
     /// The BEP 52 hash request proving this piece, plus its offset in the
     /// returned hash list.
     ///
-    /// The request is aligned down to an even piece index and normally asks
-    /// for the adjacent pair. The final hash of an odd-sized layer has no
-    /// sibling in the layer, so only one hash is requested there; the verifier
-    /// supplies the zero padding hash itself. `proof_layers` counts the uncle
-    /// layers above the parent of the requested hashes. Returns `None` when
-    /// the piece hash is already known (a single-piece file).
+    /// The request is aligned down to an even piece index and always asks for
+    /// the adjacent pair. BEP 52 requires `length` to be at least two, so an
+    /// odd final piece requests the zero padding node next to it as well: the
+    /// padded layer is a power of two, so that node is always in range. The
+    /// verifier treats the padding node as the all-zero hash. `proof_layers`
+    /// counts the uncle layers above the parent of the requested hashes.
+    /// Returns `None` when the piece hash is already known (a single-piece
+    /// file).
     pub(super) fn hash_request(&self) -> Option<(wire::HashRequestHeader, usize)> {
         let (base_layer, height) = self.hash_layers();
         if self.layer_size <= 1 {
             return None;
         }
         let aligned = self.file_piece & !1;
-        // Never ask past the end of the real layer: the padding node of an odd
-        // layer is not stored by peers.
-        let length = if aligned + 1 < self.layer_size { 2 } else { 1 };
+        // Always a valid pair: for an odd layer the second node is padding,
+        // and the padded width is the next power of two above the layer size.
+        let length = 2;
         let header = wire::HashRequestHeader {
             pieces_root: self.root,
             base_layer,
@@ -126,21 +128,20 @@ pub(super) fn verify_hash_reply(
     let Some(base) = hashes.get(..length) else {
         return false;
     };
-    // A single requested hash has no sibling in the layer: the Merkle tree
-    // pads an odd layer with the all-zero hash.
-    let sibling = if length == 1 {
-        [0u8; 32]
-    } else {
-        match base.get(1 - item.offset).copied() {
-            Some(sibling) => sibling,
-            None => return false,
-        }
+    // The hash of our piece must be one of the requested base hashes; the
+    // bytes are what we actually have, so a peer cannot substitute another.
+    if base.get(item.offset).copied() != Some(item.entry.compute(&item.data)) {
+        return false;
+    }
+    // The requested hashes form an aligned power-of-two range: fold them into
+    // their range root and let the remaining proof layers carry that to the
+    // file root. BEP 52 omits the proof layers already implied by the range,
+    // so the reply after the base hashes starts at the range root's sibling.
+    let range_root = metadata::merkle_root_v2(base);
+    let Some(position) = (item.header.index as usize).checked_div(length) else {
+        return false;
     };
-    let mut proof = Vec::with_capacity(hashes.len() - length + 1);
-    proof.push(sibling);
-    proof.extend_from_slice(&hashes[length..]);
-    let hash = item.entry.compute(&item.data);
-    metadata::verify_merkle_proof_v2(hash, item.entry.file_piece, &proof, item.entry.root)
+    metadata::verify_merkle_proof_v2(range_root, position, &hashes[length..], item.entry.root)
 }
 
 /// Requeue a piece whose hash proof was refused or never arrived.
@@ -393,35 +394,67 @@ fn piece_layer<'a>(shared: &'a Shared, entry: &V2Piece) -> Option<PieceLayer<'a>
     })
 }
 
-/// Build the `hashes` payload answering `header`, or `None` for a reject.
+/// Leaf hashes of pieces on disk, read one 16 KiB block at a time.
 ///
-/// The tree is the file's piece-layer tree: [`V2Piece`] maps the pieces root
-/// onto its base layer and padded width. Only well-formed requests over a
-/// layer we know, and whose proof work is bounded, are served.
+/// A leaf position maps to a torrent piece and a block inside it. Padding
+/// leaves past the end of the file are the zero filler hash and need no data;
+/// any other leaf needs its piece to be present.
+struct DiskLeaves<'a, 'b> {
+    shared: &'a Shared,
+    entry: &'a V2Piece,
+    /// Torrent piece index of this file's first piece.
+    anchor: usize,
+    have: Bitfield,
+    storage: &'b mut Storage,
+    buffer: Vec<u8>,
+}
+
+impl DiskLeaves<'_, '_> {
+    /// The hash of one leaf of the file's padded leaf layer.
+    fn hash(&mut self, position: usize) -> Option<[u8; 32]> {
+        let leaves = self.entry.leaves.max(1);
+        let file_piece = position / leaves;
+        let local = position % leaves;
+        let piece = self.anchor.checked_add(file_piece)?;
+        let piece_len = self.shared.piece_len(piece as u32) as usize;
+        let file_bytes = self.entry.file_bytes(piece_len);
+        let start = local * metadata::V2_BLOCK_SIZE;
+        if start >= file_bytes {
+            return Some([0u8; 32]);
+        }
+        if !self.have.get(piece) {
+            return None;
+        }
+        let end = start
+            .saturating_add(metadata::V2_BLOCK_SIZE)
+            .min(file_bytes);
+        self.buffer.resize(end - start, 0);
+        let offset = piece as u64 * self.shared.piece_length + start as u64;
+        self.storage.read_at(offset, &mut self.buffer).ok()?;
+        Some(metadata::sha256(&self.buffer))
+    }
+
+    /// Root of `width` leaves starting at `start`, all from disk.
+    fn subtree(&mut self, start: usize, width: usize) -> Option<[u8; 32]> {
+        let end = start.checked_add(width)?;
+        let mut hashes = Vec::with_capacity(width);
+        for position in start..end {
+            hashes.push(self.hash(position)?);
+        }
+        Some(metadata::merkle_root_v2(&hashes))
+    }
+}
+
+/// Validate the parts of a hash request shared by every layer.
 ///
-/// Following BEP 52, `length` must be a power of two of at least two, `index`
-/// must be a multiple of `length`, the range must fit the layer, and the
-/// proof layers must not reach past the root. The returned list is the
-/// requested hashes followed by one uncle per proof layer above them; the
-/// first `log2(length) - 1` proof layers are omitted because the requested
-/// hashes already contain them.
-pub(super) fn hash_reply(
-    shared: &Shared,
+/// Returns `(index, length, depth, uncles)`, where `uncles` is the number of
+/// proof hashes the reply appends: BEP 52 omits the first `log2(length) - 1`
+/// proof layers because the requested hashes already contain them.
+fn hash_geometry(
     header: &wire::HashRequestHeader,
-) -> Option<Vec<[u8; 32]>> {
-    // Every piece of a file describes the same layer geometry.
-    let entry = shared
-        .v2_pieces
-        .iter()
-        .flatten()
-        .find(|entry| entry.root == header.pieces_root)?;
-    // A single-piece file stores no piece layer to serve from.
-    if entry.layer_size <= 1 {
-        return None;
-    }
-    if header.base_layer != entry.leaves.trailing_zeros() {
-        return None;
-    }
+    width: usize,
+    height: u32,
+) -> Option<(usize, usize, u32, usize)> {
     let length = header.length as usize;
     if length < 2 || !length.is_power_of_two() || length > MAX_HASH_REQUEST_LENGTH as usize {
         return None;
@@ -430,11 +463,9 @@ pub(super) fn hash_reply(
     if !index.is_multiple_of(length) {
         return None;
     }
-    let end = index.checked_add(length)?;
-    if end > entry.layer_nodes {
+    if index.checked_add(length)? > width {
         return None;
     }
-    let height = entry.layer_nodes.trailing_zeros();
     let proof_layers = header.proof_layers;
     if proof_layers > MAX_HASH_PROOF_LAYERS || proof_layers > height.saturating_sub(1) {
         return None;
@@ -453,7 +484,72 @@ pub(super) fn hash_reply(
     if work > MAX_HASH_PROOF_WORK {
         return None;
     }
+    Some((index, length, depth, uncles))
+}
 
+/// Build the `hashes` payload answering `header`, or `None` for a reject.
+///
+/// The tree is the file's Merkle tree: [`V2Piece`] maps the pieces root onto
+/// its base layers and padded width. Requests are served for the piece layer
+/// (from the `.torrent` piece layers or hashes recorded during the download)
+/// and for the 16 KiB leaf layer (from piece data on disk). Only well-formed
+/// requests over a layer we know, and whose proof work is bounded, are served.
+///
+/// Following BEP 52, `length` must be a power of two of at least two, `index`
+/// must be a multiple of `length`, the range must fit the layer, and the
+/// proof layers must not reach past the root. The returned list is the
+/// requested hashes followed by one uncle per proof layer above them; the
+/// first `log2(length) - 1` proof layers are omitted because the requested
+/// hashes already contain them.
+pub(super) fn hash_reply(
+    shared: &Shared,
+    header: &wire::HashRequestHeader,
+) -> Option<Vec<[u8; 32]>> {
+    // Every piece of a file describes the same layer geometry.
+    let (torrent_index, entry) =
+        shared
+            .v2_pieces
+            .iter()
+            .enumerate()
+            .find_map(|(index, entry)| {
+                entry
+                    .as_ref()
+                    .filter(|entry| entry.root == header.pieces_root)
+                    .map(|entry| (index, entry))
+            })?;
+    let piece_layer_base = entry.leaves.trailing_zeros();
+    if header.base_layer == piece_layer_base {
+        if let Some(reply) = piece_layer_reply(shared, entry, header) {
+            return Some(reply);
+        }
+        // When the piece layer is the leaf layer (16 KiB pieces) a magnet
+        // download may not have recorded every piece hash yet; fall back to
+        // the data on disk for the pieces we do have.
+        if piece_layer_base != 0 {
+            return None;
+        }
+    }
+    if header.base_layer == 0 {
+        // Pieces of one file are contiguous in the torrent.
+        let anchor = torrent_index.checked_sub(entry.file_piece)?;
+        leaf_layer_reply(shared, entry, anchor, header)
+    } else {
+        None
+    }
+}
+
+/// Answer a request for hashes from the file's piece layer.
+fn piece_layer_reply(
+    shared: &Shared,
+    entry: &V2Piece,
+    header: &wire::HashRequestHeader,
+) -> Option<Vec<[u8; 32]>> {
+    // A single-piece file stores no piece layer to serve from.
+    if entry.layer_size <= 1 {
+        return None;
+    }
+    let height = entry.layer_nodes.trailing_zeros();
+    let (index, length, depth, uncles) = hash_geometry(header, entry.layer_nodes, height)?;
     let layer = piece_layer(shared, entry)?;
     let mut hashes = layer.range(index, length)?;
     for j in 0..uncles {
@@ -465,6 +561,68 @@ pub(super) fn hash_reply(
         let node = index.checked_shr(shift)?;
         let start = (node ^ 1).checked_shl(shift)?;
         hashes.push(layer.subtree(start, 1usize << shift)?);
+    }
+    Some(hashes)
+}
+
+/// Answer a request for hashes from the 16 KiB leaf layer.
+///
+/// The requested range and every uncle below the piece layer are computed from
+/// the stored piece data; uncles at or above the piece layer reuse the piece
+/// hashes, so a proof towards the root does not need data from every piece.
+/// The request is rejected when any needed piece is missing or any needed
+/// piece hash is unknown.
+fn leaf_layer_reply(
+    shared: &Shared,
+    entry: &V2Piece,
+    anchor: usize,
+    header: &wire::HashRequestHeader,
+) -> Option<Vec<[u8; 32]>> {
+    let piece_layer_base = entry.leaves.trailing_zeros();
+    let height = piece_layer_base.checked_add(entry.layer_nodes.trailing_zeros())?;
+    let leaves_width = entry.layer_nodes.checked_mul(entry.leaves)?;
+    let (index, length, depth, uncles) = hash_geometry(header, leaves_width, height)?;
+
+    // Piece hashes are only needed for uncle subtrees at or above that layer.
+    let reaches_piece_layer = (depth as usize)
+        .checked_add(uncles)?
+        .checked_sub(1)
+        .is_some_and(|top| top >= piece_layer_base as usize);
+    let layer = if reaches_piece_layer {
+        Some(piece_layer(shared, entry)?)
+    } else {
+        None
+    };
+    let have = shared.have.lock().ok()?.clone();
+    let mut storage = shared.storage.lock().ok()?;
+    let mut leaves = DiskLeaves {
+        shared,
+        entry,
+        anchor,
+        have,
+        storage: &mut storage,
+        buffer: Vec::new(),
+    };
+    let mut hashes = Vec::with_capacity(length + uncles);
+    for position in index..index.checked_add(length)? {
+        hashes.push(leaves.hash(position)?);
+    }
+    for j in 0..uncles {
+        let shift = depth as usize + j;
+        if shift >= usize::BITS as usize {
+            return None;
+        }
+        let shift32 = shift as u32;
+        let node = index.checked_shr(shift32)?;
+        let start = (node ^ 1).checked_shl(shift32)?;
+        let width = 1usize << shift;
+        let hash = if shift < piece_layer_base as usize {
+            leaves.subtree(start, width)?
+        } else {
+            let layer = layer.as_ref()?;
+            layer.subtree(start >> piece_layer_base, width >> piece_layer_base)?
+        };
+        hashes.push(hash);
     }
     Some(hashes)
 }
