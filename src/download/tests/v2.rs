@@ -1265,6 +1265,44 @@ fn serving_piece_layer_handles_the_maximum_length_and_proof_depth() {
 }
 
 #[test]
+fn serving_an_intermediate_layer_below_the_piece_layer() {
+    // Four pieces of four leaves each. Layer 1 sits between the 16 KiB leaves
+    // and the piece layer, so its hashes come from disk while the uncle above
+    // the piece layer comes from the torrent's piece layer.
+    let fixture = ServingFixture::new(
+        "mid-leaf",
+        4 * metadata::V2_BLOCK_SIZE as u64,
+        4,
+        true,
+        &[true, true, true, true],
+    );
+    let header = hash_header(fixture.root, 1, 0, 4, 2);
+    let hashes = hash_reply(&fixture.shared, &header).expect("intermediate layer is served");
+    assert_eq!(hashes.len(), 4 + 1);
+    assert_valid_served(&fixture, header, &hashes);
+    fixture.cleanup();
+}
+
+#[test]
+fn serving_an_intermediate_layer_above_the_piece_layer() {
+    // Sixteen pieces of four leaves each. Layer 3 is one layer above the piece
+    // layer (layer 2), so every requested hash and uncle is a subtree of the
+    // piece hashes.
+    let fixture = ServingFixture::new(
+        "mid-piece",
+        4 * metadata::V2_BLOCK_SIZE as u64,
+        16,
+        true,
+        &[],
+    );
+    let header = hash_header(fixture.root, 3, 0, 4, 2);
+    let hashes = hash_reply(&fixture.shared, &header).expect("intermediate layer is served");
+    assert_eq!(hashes.len(), 4 + 1);
+    assert_valid_served(&fixture, header, &hashes);
+    fixture.cleanup();
+}
+
+#[test]
 fn serving_rejects_malformed_headers() {
     let fixture = ServingFixture::new("malformed", metadata::V2_BLOCK_SIZE as u64, 512, true, &[]);
     let root = fixture.root;
@@ -1276,7 +1314,8 @@ fn serving_rejects_malformed_headers() {
         hash_header(root, 0, 0, MAX_HASH_REQUEST_LENGTH + 1, 0),
         hash_header(root, 0, 1, 2, 0),
         hash_header(root, 0, u32::MAX, 2, 0),
-        hash_header(root, 1, 0, 2, 0),
+        // The root layer has a single node, so no range of length >= 2 fits.
+        hash_header(root, 9, 0, 2, 0),
         hash_header(root, 0, 0, 2, MAX_HASH_PROOF_LAYERS + 1),
         hash_header(root, 0, 0, 2, 9),
         hash_header([0x77; 32], 0, 0, 2, 0),
@@ -1295,26 +1334,59 @@ fn serving_rejects_malformed_headers() {
 }
 
 #[test]
-fn serving_rejects_a_request_whose_work_exceeds_the_cap() {
+fn serving_a_deep_proof_that_used_to_exceed_the_cap() {
     let mut fixture = ServingFixture::new("work", metadata::V2_BLOCK_SIZE as u64, 1, true, &[]);
+    // Pretend the file has a tall Merkle tree while keeping only two real
+    // hashes. The padded layer's root is real, so the reply can still be
+    // checked end to end. The fixture holds the only reference, so the mapping
+    // can be adjusted in place.
+    let width = 1usize << 17;
+    let mut padded = vec![[0u8; 32]; width];
+    padded[0] = [1; 32];
+    padded[1] = [2; 32];
+    let root = metadata::merkle_root_v2(&padded);
+    {
+        let shared = Arc::get_mut(&mut fixture.shared).expect("sole reference");
+        let entry = shared.v2_pieces[0].as_mut().unwrap();
+        entry.root = root;
+        entry.leaves = 1;
+        entry.layer_nodes = width;
+        entry.layer_size = 2;
+        shared.v2_layers.insert(root, vec![[1; 32], [2; 32]]);
+    }
+    fixture.root = root;
+
+    // proof_layers = 16 is within the tree height (17) and folds
+    // 2 * 2^16 hashes, twice the old cap.
+    let header = hash_header(root, 0, 0, 2, 16);
+    let hashes = hash_reply(&fixture.shared, &header).expect("deep proof is served");
+    assert_eq!(hashes.len(), 2 + 16);
+    assert_valid_served(&fixture, header, &hashes);
+    fixture.cleanup();
+}
+
+#[test]
+fn serving_rejects_a_request_whose_work_exceeds_the_cap() {
+    let mut fixture =
+        ServingFixture::new("work-abuse", metadata::V2_BLOCK_SIZE as u64, 1, true, &[]);
     let root = fixture.root;
-    // Pretend the file has a very tall Merkle tree while keeping only two real
-    // hashes: the work bound must reject before any hashing. The fixture holds
-    // the only reference, so the mapping can be adjusted in place.
+    // A very tall tree with a known piece layer: without the work cap these
+    // requests would be answered, so a reject must come from the cap.
     {
         let shared = Arc::get_mut(&mut fixture.shared).expect("sole reference");
         let entry = shared.v2_pieces[0].as_mut().unwrap();
         entry.leaves = 1;
-        entry.layer_nodes = 1 << 20;
+        entry.layer_nodes = 1 << 22;
         entry.layer_size = 2;
         shared.v2_layers.insert(root, vec![[1; 32], [2; 32]]);
     }
 
-    // proof_layers = 19 is within the tree height (20) but the uncle work
-    // 2 * (2^19 - 1) exceeds the cap.
-    assert!(hash_reply(&fixture.shared, &hash_header(root, 0, 0, 2, 19)).is_none());
-    // A shallower proof stays within the cap and is served.
-    assert!(hash_reply(&fixture.shared, &hash_header(root, 0, 0, 2, 8)).is_some());
+    // proof_layers = 21 is within the tree height (22) but folds
+    // 2 * 2^21 hashes, twice the cap.
+    assert!(hash_reply(&fixture.shared, &hash_header(root, 0, 0, 2, 21)).is_none());
+    // A wide range with many uncles is abusive too:
+    // 512 * 2^13 hashes exceeds the cap.
+    assert!(hash_reply(&fixture.shared, &hash_header(root, 0, 0, 512, 21)).is_none());
     fixture.cleanup();
 }
 
