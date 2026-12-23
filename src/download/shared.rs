@@ -22,7 +22,12 @@ pub(super) struct Shared {
     /// BEP 30 Merkle root, checked when the download completes if piece
     /// layers were unavailable.
     pub(super) merkle_root: Option<[u8; 20]>,
-    /// Leaf hashes observed during a Merkle download without piece layers.
+    /// Known SHA-1 piece hashes for a Merkle torrent without a full hash list.
+    ///
+    /// Filled from the torrent when it supplies hashes and from each piece's
+    /// SHA-1 as it completes; a `None` slot is simply not known yet. Uploads
+    /// use it to build BEP 30 paths without ever waiting for a missing hash,
+    /// and the final root check uses it when the download finishes.
     pub(super) merkle_leaves: Option<Mutex<Vec<Option<[u8; 20]>>>>,
     pub(super) piece_length: u64,
     pub(super) total_length: u64,
@@ -60,7 +65,8 @@ impl Shared {
     /// the `.torrent` supplied piece layers the hash is compared immediately,
     /// otherwise (magnet metadata) it is recorded for the final root check and
     /// the piece is accepted provisionally. Without per-piece hashes (a Merkle
-    /// torrent from a magnet link) the v1 SHA-1 is recorded the same way.
+    /// torrent from a magnet link) the v1 SHA-1 is accepted provisionally and
+    /// recorded for the final root check, then confirmed at completion.
     pub(super) fn verify_piece(&self, index: u32, data: &[u8]) -> bool {
         let entry = self.v2_pieces.get(index as usize).and_then(Option::as_ref);
         if let Some(entry) = entry {
@@ -80,12 +86,30 @@ impl Shared {
         if self.has_piece_hashes {
             return self.pieces.get(index as usize) == Some(&data_hash);
         }
+        // Record provisionally for the final root check; `complete_piece`
+        // replaces this with the kept copy's hash. Never overwrite a hash
+        // already recorded, so a late endgame duplicate cannot spoil it.
         if let Some(leaves) = &self.merkle_leaves {
             if let Some(slot) = leaves.lock().unwrap().get_mut(index as usize) {
-                *slot = Some(data_hash);
+                if slot.is_none() {
+                    *slot = Some(data_hash);
+                }
             }
         }
         true
+    }
+
+    /// BEP 30 hash list for `piece` built from the hashes known so far.
+    ///
+    /// Uses the torrent's full SHA-1 list when it has one, otherwise the piece
+    /// hashes recorded as pieces completed. `None` means a needed uncle is
+    /// still missing, so the caller sends a plain piece instead of blocking.
+    pub(super) fn merkle_path(&self, piece: usize) -> Option<Vec<(usize, [u8; 20])>> {
+        if self.has_piece_hashes {
+            return TorrentInfo::merkle_path(&self.pieces, piece);
+        }
+        let leaves = self.merkle_leaves.as_ref()?.lock().unwrap();
+        TorrentInfo::merkle_path_known(&leaves, piece)
     }
 
     /// The BEP 52 piece entry when a peer proof is needed before accepting it.
@@ -297,6 +321,15 @@ impl Shared {
                         .try_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
                             remaining.checked_sub(1)
                         });
+            }
+        }
+        // Remember the SHA-1 of the kept copy: later BEP 30 uploads can prove
+        // it, and the final root check has every completed leaf. Only a piece
+        // that actually completed reaches this point, so an endgame duplicate
+        // can never replace it.
+        if let Some(recorded) = &self.merkle_leaves {
+            if let Some(slot) = recorded.lock().unwrap().get_mut(piece as usize) {
+                *slot = Some(sha1::sha1(data));
             }
         }
         self.downloaded

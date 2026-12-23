@@ -285,6 +285,49 @@ pub fn merkle_path(hashes: &[[u8; 20]], piece: usize) -> Option<Vec<(usize, [u8;
     Some(path)
 }
 
+/// BEP 30 hash list for `piece` from whatever SHA-1 piece hashes are known.
+///
+/// `hashes` holds one optional hash per piece in piece order; a missing entry
+/// is a piece whose hash has not been computed yet. The leaf layer is padded
+/// with the all-zero filler hash to the next power of two, exactly like
+/// [`merkle_root`], so hashes past the end of `hashes` are known filler.
+///
+/// Returns `None` as soon as the piece's own hash or any uncle on its path to
+/// the root is unknown: a partial path cannot be verified. This lets the
+/// upload path fall back to a plain piece instead of waiting for hashes.
+pub fn merkle_path_known(
+    hashes: &[Option<[u8; 20]>],
+    piece: usize,
+) -> Option<Vec<(usize, [u8; 20])>> {
+    let own = hashes.get(piece).copied().flatten()?;
+    let width = hashes.len().checked_next_power_of_two()?;
+    let mut level: Vec<Option<[u8; 20]>> = hashes.to_vec();
+    // Leaves beyond the piece count are the filler hash, which is known.
+    level.resize(width, Some([0u8; 20]));
+    let mut position = piece;
+    let leaf = width.checked_sub(1)?.checked_add(piece)?;
+    let mut path = vec![(leaf, own)];
+    while level.len() > 1 {
+        let base = level.len() - 1;
+        let sibling = level.get(position ^ 1).copied().flatten()?;
+        path.push((base.checked_add(position ^ 1)?, sibling));
+        let mut parents = Vec::with_capacity(level.len() / 2);
+        for pair in level.as_chunks::<2>().0 {
+            parents.push(match (pair[0], pair[1]) {
+                (Some(left), Some(right)) => Some(hash_pair(&left, &right)),
+                _ => None,
+            });
+        }
+        level = parents;
+        position /= 2;
+    }
+    // A single leaf is already the root; otherwise append the root itself.
+    if path.last().map(|node| node.0) != Some(0) {
+        path.push((0, level[0]?));
+    }
+    Some(path)
+}
+
 impl TorrentInfo {
     /// BEP 30 hash list for `piece`, from a full list of SHA-1 piece hashes.
     ///
@@ -292,5 +335,17 @@ impl TorrentInfo {
     /// code already has in scope; `None` means the piece is unknown.
     pub fn merkle_path(piece_hashes: &[[u8; 20]], piece: usize) -> Option<Vec<(usize, [u8; 20])>> {
         merkle_path(piece_hashes, piece)
+    }
+
+    /// BEP 30 hash list for `piece` from partially known SHA-1 hashes.
+    ///
+    /// This is the free [`merkle_path_known`] reachable through a type the
+    /// download code already has in scope; `None` means a path node is still
+    /// unknown.
+    pub fn merkle_path_known(
+        piece_hashes: &[Option<[u8; 20]>],
+        piece: usize,
+    ) -> Option<Vec<(usize, [u8; 20])>> {
+        merkle_path_known(piece_hashes, piece)
     }
 }

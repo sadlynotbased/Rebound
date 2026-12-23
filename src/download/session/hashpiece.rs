@@ -7,7 +7,8 @@ const MAX_REQUEST_LENGTH: u32 = 128 * 1024;
 /// supports it and the piece can be proven.
 ///
 /// Returns whether anything was sent. Falling back to a plain `piece` keeps
-/// non-Merkle peers and torrents without a full piece-hash list working.
+/// non-Merkle peers and pieces whose Merkle path is not known yet working, so
+/// hashing never blocks an upload.
 pub(super) fn serve_piece(
     stream: &mut PeerStream,
     shared: &Shared,
@@ -37,9 +38,8 @@ fn serve_hashpiece(
     begin: u32,
     length: u32,
 ) -> io::Result<bool> {
-    // A path can only be built for a Merkle torrent whose piece-hash list is
-    // complete; without one the peer could not verify the piece.
-    if shared.merkle_root.is_none() || !shared.has_piece_hashes {
+    // Only a Merkle torrent has a BEP 30 tree to prove a piece against.
+    if shared.merkle_root.is_none() {
         return Ok(false);
     }
     if (index as usize) >= shared.num_pieces || length == 0 || length > MAX_REQUEST_LENGTH {
@@ -52,7 +52,9 @@ fn serve_hashpiece(
         return Ok(false);
     }
     let hashes = if begin == 0 {
-        let Some(path) = TorrentInfo::merkle_path(&shared.pieces, index as usize) else {
+        // Build from the hashes known so far. A missing uncle means a plain
+        // piece is sent now rather than waiting for it to arrive.
+        let Some(path) = shared.merkle_path(index as usize) else {
             return Ok(false);
         };
         // Never send a path that does not fold to the trusted root.
