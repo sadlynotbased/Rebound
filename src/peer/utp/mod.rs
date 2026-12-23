@@ -9,6 +9,7 @@
 //! ACKs, retransmission with an RTT-derived timeout, a receive window and a
 //! delay-based (LEDBAT-style) congestion window.
 
+mod congestion;
 mod driver;
 mod listener;
 mod packet;

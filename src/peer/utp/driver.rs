@@ -1,5 +1,6 @@
 //! Per-connection driver: handshake state, reliability and congestion control.
 
+use super::congestion::Congestion;
 use super::packet::{Packet, PacketType, MTU};
 use super::seq::seq_before;
 use super::transport::{Registry, Transport};
@@ -12,10 +13,6 @@ use std::sync::mpsc::{Receiver, SyncSender, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// LEDBAT delay target in milliseconds.
-const TARGET_DELAY_MS: f64 = 100.0;
-const MIN_CWND: u32 = 2 * MTU as u32;
-const MAX_CWND: u32 = 8 << 20;
 /// Maximum time without any packet before the connection is abandoned.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maximum out-of-order sequence numbers kept per connection.
@@ -45,14 +42,12 @@ pub(super) struct Driver {
     unacked: BTreeMap<u16, Unacked>,
     cur_window: u32,
     peer_window: u32,
-    cwnd: u32,
+    congestion: Congestion,
     srtt: f64,
     rtt_var: f64,
     timeout_ms: f64,
     has_rtt: bool,
     reply_micro: u32,
-    base_delay: Option<u32>,
-    our_delay: u32,
     queue: VecDeque<Vec<u8>>,
     current: Vec<u8>,
     outgoing: Receiver<Vec<u8>>,
@@ -150,14 +145,12 @@ impl Driver {
             unacked: BTreeMap::new(),
             cur_window: 0,
             peer_window,
-            cwnd: 4 * MTU as u32,
+            congestion: Congestion::new(),
             srtt: 0.0,
             rtt_var: 0.0,
             timeout_ms: 1000.0,
             has_rtt: false,
             reply_micro: 0,
-            base_delay: None,
-            our_delay: 0,
             queue: VecDeque::new(),
             current: Vec::new(),
             outgoing,
@@ -280,7 +273,7 @@ impl Driver {
                     None => break,
                 }
             }
-            let window = self.cwnd.min(self.peer_window).max(MTU as u32);
+            let window = self.congestion.cwnd().min(self.peer_window).max(MTU as u32);
             let allowed = window.saturating_sub(self.cur_window);
             if (allowed as usize) < 150 {
                 break;
@@ -308,16 +301,14 @@ impl Driver {
     }
 
     fn handle(&mut self, packet: Packet) {
-        self.last_packet = Instant::now();
+        let now = Instant::now();
+        self.last_packet = now;
 
-        // One-way delay sample, fed back to the peer in our timestamps.
+        // One-way delay sample, fed back to the peer in our timestamps and
+        // used to steer the congestion window.
         let delay = micros().wrapping_sub(packet.timestamp);
         self.reply_micro = delay;
-        let base = *self.base_delay.get_or_insert(delay);
-        if delay < base {
-            self.base_delay = Some(delay);
-        }
-        self.our_delay = delay.saturating_sub(self.base_delay.unwrap_or(delay));
+        self.congestion.observe_delay(now, delay);
         if packet.window > 0 {
             self.peer_window = packet.window;
         }
@@ -425,12 +416,9 @@ impl Driver {
             self.timeout_ms = (self.srtt + self.rtt_var * 4.0).max(500.0);
         }
 
-        // Delay-based window adjustment (LEDBAT-like).
-        let delay_ms = self.our_delay as f64 / 1000.0;
-        let delay_factor = (TARGET_DELAY_MS - delay_ms) / TARGET_DELAY_MS;
-        let window_factor = self.cur_window as f64 / self.cwnd.max(1) as f64;
-        let gain = delay_factor * window_factor * MTU as f64;
-        self.cwnd = (self.cwnd as f64 + gain).clamp(MIN_CWND as f64, MAX_CWND as f64) as u32;
+        // Delay-based window adjustment (LEDBAT).
+        self.congestion
+            .on_ack(packet.data.len() as u32, self.cur_window);
     }
 
     fn retransmit_oldest(&mut self) {
@@ -448,7 +436,7 @@ impl Driver {
                 packet.retransmits += 1;
             }
         }
-        self.cwnd = (self.cwnd / 2).max(MIN_CWND);
+        self.congestion.on_loss();
     }
 
     fn check_timeouts(&mut self) {
@@ -470,6 +458,6 @@ impl Driver {
             }
         }
         self.timeout_ms = (self.timeout_ms * 2.0).min(60_000.0);
-        self.cwnd = (self.cwnd / 2).max(MIN_CWND);
+        self.congestion.on_loss();
     }
 }
