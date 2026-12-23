@@ -386,7 +386,11 @@ fn fake_peer(
 }
 
 /// A valid `hashes` reply proving `piece` against the file's piece layer.
-fn hash_reply(header: &wire::HashRequestHeader, layer: &[[u8; 32]], piece: usize) -> wire::Message {
+fn piece_hash_reply(
+    header: &wire::HashRequestHeader,
+    layer: &[[u8; 32]],
+    piece: usize,
+) -> wire::Message {
     let aligned = piece & !1;
     let proof = metadata::merkle_proof_v2(layer, piece).expect("piece in the layer");
     // The first proof hash is the piece-layer sibling, which is the zero
@@ -430,7 +434,7 @@ fn hash_exchange_accepts_a_valid_proof() {
             let piece = requests;
             requests += 1;
             assert_eq!(piece, 0, "only the wanted piece is requested");
-            wire::write_message(socket, &hash_reply(header, &hashes, piece)).unwrap();
+            wire::write_message(socket, &piece_hash_reply(header, &hashes, piece)).unwrap();
             true
         },
     );
@@ -441,9 +445,9 @@ fn hash_exchange_accepts_a_valid_proof() {
 }
 
 #[test]
-fn hash_exchange_handles_the_padding_node_of_an_odd_layer() {
-    // Three pieces make a four-node padded tree: the last piece has no
-    // sibling in the real layer, so only one hash is requested.
+fn hash_exchange_requests_the_padding_node_of_an_odd_layer() {
+    // Three pieces make a four-node padded tree. BEP 52 forbids length one,
+    // so the last piece is requested together with its zero padding sibling.
     let fixture = v2_fixture("odd", 3, &[false, false, true]);
     let (socket, peer) = spawn_run_peer(&fixture.shared, false);
     let data = fixture.data.clone();
@@ -456,8 +460,13 @@ fn hash_exchange_handles_the_padding_node_of_an_odd_layer() {
         |header, socket| {
             requests += 1;
             assert_eq!(header.index, 2);
-            assert_eq!(header.length, 1, "no sibling exists for the last hash");
-            wire::write_message(socket, &hash_reply(header, &hashes, 2)).unwrap();
+            assert_eq!(header.length, 2, "the padding node is requested too");
+            let reply = piece_hash_reply(header, &hashes, 2);
+            // The padded layer has a zero second hash.
+            if let wire::Message::Hashes { hashes, .. } = &reply {
+                assert_eq!(hashes[1], [0u8; 32]);
+            }
+            wire::write_message(socket, &reply).unwrap();
             true
         },
     );
@@ -481,7 +490,7 @@ fn hash_exchange_rejects_an_invalid_proof_and_requeues() {
         |header, socket| {
             requests += 1;
             if requests == 1 {
-                let reply = corrupt_hash_reply(hash_reply(header, &hashes, 0), 0);
+                let reply = corrupt_hash_reply(piece_hash_reply(header, &hashes, 0), 0);
                 wire::write_message(socket, &reply).unwrap();
                 // Half-close instead of dropping the socket: the client
                 // must still receive the bad proof, then sees EOF and
@@ -924,7 +933,7 @@ fn many_pieces_with_out_of_order_hash_replies_all_complete() {
         socket,
         &[true; 32],
         |index| data[index as usize].clone(),
-        |header| hash_reply(header, &hashes, header.index as usize),
+        |header| piece_hash_reply(header, &hashes, header.index as usize),
     );
     join_within(peer, Duration::from_secs(10)).unwrap();
     let have = fixture.shared.have.lock().unwrap();
@@ -985,7 +994,7 @@ fn hash_reject_requeues_without_dropping_the_connection() {
                 // piece and let it be downloaded over the same socket.
                 wire::write_message(socket, &wire::Message::Have(1)).unwrap();
             } else if requests == 2 {
-                wire::write_message(socket, &hash_reply(header, &hashes, 1)).unwrap();
+                wire::write_message(socket, &piece_hash_reply(header, &hashes, 1)).unwrap();
                 // Half-close so the client still reads the reply; the peer
                 // side keeps draining until the client closes too.
                 let _ = socket.shutdown(std::net::Shutdown::Write);
@@ -1001,4 +1010,435 @@ fn hash_reject_requeues_without_dropping_the_connection() {
     assert!(!have0);
     assert!(have1);
     std::fs::remove_dir_all(&fixture.directory).unwrap();
+}
+
+/// A v2 download with one file of `piece_count` pieces, real storage and the
+/// selected pieces written to disk, for exercising the serving side.
+struct ServingFixture {
+    shared: Arc<Shared>,
+    root: [u8; 32],
+    directory: PathBuf,
+}
+
+impl ServingFixture {
+    fn new(
+        label: &str,
+        piece_length: u64,
+        piece_count: usize,
+        layers: bool,
+        have: &[bool],
+    ) -> Self {
+        let leaves = (piece_length / metadata::V2_BLOCK_SIZE as u64) as usize;
+        let data: Vec<Vec<u8>> = (0..piece_count)
+            .map(|index| vec![0x10u8.wrapping_add(index as u8); piece_length as usize])
+            .collect();
+        let piece_hashes: Vec<[u8; 32]> = data
+            .iter()
+            .map(|piece| metadata::v2_piece_hash(piece, piece.len(), leaves))
+            .collect();
+        let root = metadata::merkle_root_v2(&piece_hashes);
+        let total_length = piece_length * piece_count as u64;
+        let path = PathBuf::from(format!("serving-{label}.bin"));
+        let info = TorrentInfo {
+            name: label.to_string(),
+            piece_length,
+            pieces: Vec::new(),
+            files: vec![metadata::FileEntry {
+                path: path.clone(),
+                length: total_length,
+                padding: false,
+            }],
+            is_multi: false,
+            total_length,
+            private: false,
+        };
+        let v2_info = V2Info {
+            meta_version: Some(2),
+            files: vec![metadata::V2FileEntry {
+                path: path.clone(),
+                length: total_length,
+                pieces_root: Some(root),
+            }],
+            piece_layers: if layers {
+                BTreeMap::from([(root, piece_hashes.clone())])
+            } else {
+                BTreeMap::new()
+            },
+        };
+        let bep = Bep52::new([0x99; 32], &info, &v2_info).expect("v2 piece mapping");
+
+        let directory =
+            std::env::temp_dir().join(format!("rebound-serve-{}-{label}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let mut storage = Storage::create(&directory.join(&path), &info).unwrap();
+        let mut have_bits = Bitfield::new(piece_count);
+        let mut recorded = vec![None; piece_count];
+        for (index, present) in have.iter().enumerate() {
+            if *present {
+                have_bits.set(index);
+                recorded[index] = Some(piece_hashes[index]);
+                storage
+                    .write_at(index as u64 * piece_length, &data[index])
+                    .unwrap();
+            }
+        }
+        storage.flush().unwrap();
+        let now = Instant::now();
+        let shared = Arc::new(Shared {
+            info_hash: [1; 20],
+            private: false,
+            info_hash_v2: Some([0x99; 32]),
+            v2_only: true,
+            v2_pieces: bep.pieces,
+            v2_layers: v2_info.piece_layers,
+            v2_leaves: Some(Mutex::new(recorded)),
+            pieces: Vec::new(),
+            has_piece_hashes: false,
+            merkle_root: None,
+            merkle_leaves: None,
+            piece_length,
+            total_length,
+            num_pieces: piece_count,
+            wanted: Bitfield::new(piece_count),
+            have: Mutex::new(have_bits),
+            availability: Mutex::new(vec![0; piece_count]),
+            queue: Mutex::new(VecDeque::new()),
+            storage: Mutex::new(storage),
+            downloaded: AtomicU64::new(0),
+            initial_downloaded: 0,
+            started: now,
+            speed: Mutex::new(SpeedMeter::new(now, 0)),
+            remaining: AtomicUsize::new(0),
+            finished: AtomicBool::new(false),
+            last_report: Mutex::new(now),
+            last_progress: Mutex::new(now),
+            super_seed: None,
+        });
+        Self {
+            shared,
+            root,
+            directory,
+        }
+    }
+
+    fn cleanup(self) {
+        std::fs::remove_dir_all(&self.directory).unwrap();
+    }
+}
+
+fn hash_header(
+    root: [u8; 32],
+    base_layer: u32,
+    index: u32,
+    length: u32,
+    proof_layers: u32,
+) -> wire::HashRequestHeader {
+    wire::HashRequestHeader {
+        pieces_root: root,
+        base_layer,
+        index,
+        length,
+        proof_layers,
+    }
+}
+
+/// Check that a served reply is a complete proof of `header`'s range.
+fn assert_valid_served(
+    fixture: &ServingFixture,
+    header: wire::HashRequestHeader,
+    hashes: &[[u8; 32]],
+) {
+    let depth = header.length.trailing_zeros();
+    let uncles = if header.proof_layers >= depth {
+        (header.proof_layers - depth + 1) as usize
+    } else {
+        0
+    };
+    assert_eq!(hashes.len(), header.length as usize + uncles);
+    let range_root = metadata::merkle_root_v2(&hashes[..header.length as usize]);
+    let position = header.index as usize / header.length as usize;
+    assert!(
+        metadata::verify_merkle_proof_v2(
+            range_root,
+            position,
+            &hashes[header.length as usize..],
+            fixture.root,
+        ),
+        "served reply does not prove the range to the file root"
+    );
+}
+
+#[test]
+fn serving_leaf_layer_reads_the_piece_from_disk() {
+    // Four pieces of four leaves each; only piece 0 is on disk. Proof layers
+    // above the first uncle come from the torrent's piece layer.
+    let fixture = ServingFixture::new(
+        "leaf",
+        4 * metadata::V2_BLOCK_SIZE as u64,
+        4,
+        true,
+        &[true, false, false, false],
+    );
+    let header = hash_header(fixture.root, 0, 0, 2, 3);
+    let hashes = hash_reply(&fixture.shared, &header).expect("leaf request is served");
+    assert_eq!(
+        hashes[0],
+        metadata::sha256(&vec![0x10; metadata::V2_BLOCK_SIZE])
+    );
+    assert_valid_served(&fixture, header, &hashes);
+    fixture.cleanup();
+}
+
+#[test]
+fn serving_leaf_layer_spans_pieces_on_disk() {
+    let fixture = ServingFixture::new(
+        "leaf-span",
+        4 * metadata::V2_BLOCK_SIZE as u64,
+        4,
+        true,
+        &[true, true, false, false],
+    );
+    // Eight leaves cover pieces 0 and 1; the one uncle subtree is pieces 2-3.
+    let header = hash_header(fixture.root, 0, 0, 8, 3);
+    let hashes = hash_reply(&fixture.shared, &header).expect("multi-piece leaf range is served");
+    assert_valid_served(&fixture, header, &hashes);
+    fixture.cleanup();
+}
+
+#[test]
+fn serving_leaf_layer_rejects_a_piece_we_do_not_have() {
+    let fixture = ServingFixture::new(
+        "leaf-missing",
+        4 * metadata::V2_BLOCK_SIZE as u64,
+        4,
+        true,
+        &[true, false, false, false],
+    );
+    // Leaves 4-5 belong to piece 1, which is not on disk.
+    let header = hash_header(fixture.root, 0, 4, 2, 3);
+    assert!(hash_reply(&fixture.shared, &header).is_none());
+    // Without piece layers a proof whose uncle needs an unknown piece is
+    // rejected too.
+    let fixture_no_layers = ServingFixture::new(
+        "leaf-no-layers",
+        4 * metadata::V2_BLOCK_SIZE as u64,
+        4,
+        false,
+        &[true, false, false, false],
+    );
+    let header = hash_header(fixture_no_layers.root, 0, 0, 2, 3);
+    assert!(hash_reply(&fixture_no_layers.shared, &header).is_none());
+    fixture.cleanup();
+    fixture_no_layers.cleanup();
+}
+
+#[test]
+fn serving_leaf_layer_works_for_a_single_piece_file() {
+    let fixture = ServingFixture::new(
+        "leaf-single",
+        4 * metadata::V2_BLOCK_SIZE as u64,
+        1,
+        false,
+        &[true],
+    );
+    let header = hash_header(fixture.root, 0, 0, 2, 1);
+    let hashes = hash_reply(&fixture.shared, &header).expect("single-piece leaf request is served");
+    assert_valid_served(&fixture, header, &hashes);
+    fixture.cleanup();
+}
+
+#[test]
+fn serving_piece_layer_handles_the_maximum_length_and_proof_depth() {
+    // 512 pieces of one leaf: the piece layer is exactly 512 wide.
+    let fixture = ServingFixture::new("max", metadata::V2_BLOCK_SIZE as u64, 512, true, &[]);
+    let max_length = hash_header(fixture.root, 0, 0, MAX_HASH_REQUEST_LENGTH, 8);
+    let hashes = hash_reply(&fixture.shared, &max_length).expect("maximum length is served");
+    assert_eq!(hashes.len(), MAX_HASH_REQUEST_LENGTH as usize);
+    assert_valid_served(&fixture, max_length, &hashes);
+
+    let max_proof = hash_header(fixture.root, 0, 0, 2, 8);
+    let hashes = hash_reply(&fixture.shared, &max_proof).expect("maximum proof depth is served");
+    assert_eq!(hashes.len(), 2 + 8);
+    assert_valid_served(&fixture, max_proof, &hashes);
+    fixture.cleanup();
+}
+
+#[test]
+fn serving_rejects_malformed_headers() {
+    let fixture = ServingFixture::new("malformed", metadata::V2_BLOCK_SIZE as u64, 512, true, &[]);
+    let root = fixture.root;
+    let bad = [
+        hash_header(root, 0, 0, 0, 0),
+        hash_header(root, 0, 0, 1, 0),
+        hash_header(root, 0, 0, 3, 0),
+        hash_header(root, 0, 0, 6, 0),
+        hash_header(root, 0, 0, MAX_HASH_REQUEST_LENGTH + 1, 0),
+        hash_header(root, 0, 1, 2, 0),
+        hash_header(root, 0, u32::MAX, 2, 0),
+        hash_header(root, 1, 0, 2, 0),
+        hash_header(root, 0, 0, 2, MAX_HASH_PROOF_LAYERS + 1),
+        hash_header(root, 0, 0, 2, 9),
+        hash_header([0x77; 32], 0, 0, 2, 0),
+    ];
+    for header in bad {
+        assert!(hash_reply(&fixture.shared, &header).is_none(), "{header:?}");
+    }
+    // Serving a malformed request writes a reject, not a panic.
+    let mut out = Vec::new();
+    serve_hash_request(&mut out, &fixture.shared, &bad[0]).unwrap();
+    assert!(matches!(
+        wire::read_message(&mut std::io::Cursor::new(out)).unwrap(),
+        Some(wire::Message::HashReject(_))
+    ));
+    fixture.cleanup();
+}
+
+#[test]
+fn serving_rejects_a_request_whose_work_exceeds_the_cap() {
+    let mut fixture = ServingFixture::new("work", metadata::V2_BLOCK_SIZE as u64, 1, true, &[]);
+    let root = fixture.root;
+    // Pretend the file has a very tall Merkle tree while keeping only two real
+    // hashes: the work bound must reject before any hashing. The fixture holds
+    // the only reference, so the mapping can be adjusted in place.
+    {
+        let shared = Arc::get_mut(&mut fixture.shared).expect("sole reference");
+        let entry = shared.v2_pieces[0].as_mut().unwrap();
+        entry.leaves = 1;
+        entry.layer_nodes = 1 << 20;
+        entry.layer_size = 2;
+        shared.v2_layers.insert(root, vec![[1; 32], [2; 32]]);
+    }
+
+    // proof_layers = 19 is within the tree height (20) but the uncle work
+    // 2 * (2^19 - 1) exceeds the cap.
+    assert!(hash_reply(&fixture.shared, &hash_header(root, 0, 0, 2, 19)).is_none());
+    // A shallower proof stays within the cap and is served.
+    assert!(hash_reply(&fixture.shared, &hash_header(root, 0, 0, 2, 8)).is_some());
+    fixture.cleanup();
+}
+
+#[test]
+fn serving_many_requests_concurrently_stays_bounded() {
+    let fixture = ServingFixture::new(
+        "concurrent",
+        4 * metadata::V2_BLOCK_SIZE as u64,
+        64,
+        true,
+        &[true, true],
+    );
+    let root = fixture.root;
+    let shared = Arc::clone(&fixture.shared);
+    let handles: Vec<_> = (0..8)
+        .map(|worker| {
+            let shared = Arc::clone(&shared);
+            thread::spawn(move || {
+                let mut replies = 0usize;
+                for round in 0..100u32 {
+                    // Alternate a piece-layer pair with a wide leaf range; both
+                    // are fully backed by layers and pieces 0-1 on disk.
+                    let header = if (round + worker) % 2 == 0 {
+                        hash_header(root, 2, (round % 32) * 2, 2, 5)
+                    } else {
+                        hash_header(root, 0, 0, 8, 7)
+                    };
+                    let hashes = hash_reply(&shared, &header).expect("bounded request is served");
+                    assert!(
+                        hashes.len()
+                            <= MAX_HASH_REQUEST_LENGTH as usize + MAX_HASH_PROOF_LAYERS as usize
+                    );
+                    replies += 1;
+                }
+                replies
+            })
+        })
+        .collect();
+    let total: usize = handles
+        .into_iter()
+        .map(|handle| handle.join().unwrap())
+        .sum();
+    assert!(total > 0);
+    drop(shared);
+    fixture.cleanup();
+}
+
+/// A writer that accepts a fixed byte budget and then stops reading, like a
+/// peer whose socket buffer is full.
+struct BudgetWriter {
+    remaining: usize,
+}
+
+impl Write for BudgetWriter {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        if self.remaining == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "peer not reading",
+            ));
+        }
+        let take = buffer.len().min(self.remaining);
+        self.remaining -= take;
+        Ok(take)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn serving_to_a_peer_that_stops_reading_is_bounded() {
+    let fixture = ServingFixture::new(
+        "backpressure",
+        metadata::V2_BLOCK_SIZE as u64,
+        512,
+        true,
+        &[],
+    );
+    let root = fixture.root;
+    let mut writer = BudgetWriter {
+        remaining: 64 * 1024,
+    };
+    let header = hash_header(root, 0, 0, MAX_HASH_REQUEST_LENGTH, 8);
+    let mut served = 0usize;
+    // The reply is larger than the budget: the write fails cleanly instead of
+    // queueing replies without bound.
+    let result = loop {
+        match serve_hash_request(&mut writer, &fixture.shared, &header) {
+            Ok(()) => served += 1,
+            Err(error) => break error,
+        }
+        assert!(
+            served < 100,
+            "the writer must eventually apply backpressure"
+        );
+    };
+    assert_eq!(result.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(writer.remaining, 0);
+    assert!(served < 100);
+    fixture.cleanup();
+}
+
+#[test]
+fn serving_leaf_layer_falls_back_to_disk_when_the_piece_layer_is_unknown() {
+    // With 16 KiB pieces the piece layer is the leaf layer. A resumed piece
+    // may have no recorded hash yet, so the data on disk answers instead.
+    let mut fixture = ServingFixture::new(
+        "leaf-eq",
+        metadata::V2_BLOCK_SIZE as u64,
+        2,
+        false,
+        &[true, true],
+    );
+    {
+        let shared = Arc::get_mut(&mut fixture.shared).expect("sole reference");
+        let recorded = shared.v2_leaves.as_ref().unwrap();
+        for slot in recorded.lock().unwrap().iter_mut() {
+            *slot = None;
+        }
+    }
+    let header = hash_header(fixture.root, 0, 0, 2, 0);
+    let hashes = hash_reply(&fixture.shared, &header).expect("disk leaves are served");
+    assert_valid_served(&fixture, header, &hashes);
+    fixture.cleanup();
 }
