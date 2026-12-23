@@ -297,6 +297,50 @@ fn bep30_merkle_path_rejects_a_truncated_path() {
 }
 
 #[test]
+fn bep30_known_merkle_path_matches_the_full_one() {
+    // Five leaves pad the tree to eight, like a non-power-of-two piece count.
+    let leaves: Vec<[u8; 20]> = (0..5u8).map(|index| sha1::sha1(&[index])).collect();
+    let root = merkle_root(&leaves);
+    let width = leaves.len().next_power_of_two();
+    let known: Vec<Option<[u8; 20]>> = leaves.iter().copied().map(Some).collect();
+    for (piece, hash) in leaves.iter().enumerate() {
+        let path = crate::metadata::merkle::merkle_path_known(&known, piece).unwrap();
+        assert_eq!(
+            path,
+            crate::metadata::merkle::merkle_path(&leaves, piece).unwrap(),
+            "piece {piece}"
+        );
+        assert!(verify_merkle_path(*hash, piece, width, &path, root));
+    }
+}
+
+#[test]
+fn bep30_known_merkle_path_needs_the_own_hash_and_every_uncle() {
+    let leaves: Vec<[u8; 20]> = (0..4u8).map(|index| sha1::sha1(&[index])).collect();
+    let mut known: Vec<Option<[u8; 20]>> = leaves.iter().copied().map(Some).collect();
+
+    // Piece 0's own hash is unknown.
+    known[0] = None;
+    assert_eq!(crate::metadata::merkle::merkle_path_known(&known, 0), None);
+    // Piece 1 misses its first-level sibling (leaf 0).
+    assert_eq!(crate::metadata::merkle::merkle_path_known(&known, 1), None);
+    // Piece 2 has its first-level sibling but misses the uncle above it.
+    assert_eq!(crate::metadata::merkle::merkle_path_known(&known, 2), None);
+    // Piece 3 does not need leaf 0 at the first level, but does higher up.
+    assert_eq!(crate::metadata::merkle::merkle_path_known(&known, 3), None);
+    // A piece outside the known range has no own hash.
+    assert_eq!(crate::metadata::merkle::merkle_path_known(&known, 4), None);
+
+    known[0] = Some(leaves[0]);
+    for piece in 0..leaves.len() {
+        assert!(
+            crate::metadata::merkle::merkle_path_known(&known, piece).is_some(),
+            "piece {piece}"
+        );
+    }
+}
+
+#[test]
 fn sha256_known_vectors() {
     assert_eq!(
         crate::util::hex_encode(&sha256(b"")),

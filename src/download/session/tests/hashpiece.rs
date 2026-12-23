@@ -75,7 +75,8 @@ fn fixture(
         },
         has_piece_hashes: full_hashes,
         merkle_root: root,
-        merkle_leaves: None,
+        // A root-only Merkle torrent fills this map as pieces complete.
+        merkle_leaves: (merkle && !full_hashes).then(|| Mutex::new(vec![None; pieces])),
         piece_length,
         total_length,
         num_pieces: pieces,
@@ -271,5 +272,57 @@ fn missing_piece_hashes_fall_back_to_a_plain_piece() {
     };
     assert_eq!((*index, *begin), (0, 0));
     assert_eq!(data, &fixture.data[0]);
+    std::fs::remove_dir_all(fixture.directory).unwrap();
+}
+
+#[test]
+fn root_only_hashes_accumulate_into_a_valid_hashpiece() {
+    let fixture = fixture("accumulate", 32, 4, true, false);
+    {
+        // Start empty so every hash below comes from completing a piece.
+        let mut have = fixture.shared.have.lock().unwrap();
+        for index in 0..4 {
+            have.clear(index);
+        }
+    }
+    // Only piece 2 is complete: its sibling and uncle are still unknown.
+    fixture.shared.complete_piece(2, &fixture.data[2]).unwrap();
+    // The fixture starts with nothing remaining, so completion would mark the
+    // session finished and end it before it can serve the request.
+    fixture.shared.finished.store(false, Ordering::Relaxed);
+    let answers = request(&fixture, &[(2, 0, 32)]);
+    assert!(
+        matches!(answers[0], Answer::Plain { .. }),
+        "expected a plain piece while uncles are missing, got {:?}",
+        answers[0]
+    );
+
+    for index in [0u32, 1, 3] {
+        fixture
+            .shared
+            .complete_piece(index, &fixture.data[index as usize])
+            .unwrap();
+    }
+    fixture.shared.finished.store(false, Ordering::Relaxed);
+    // Every leaf is known now, so the same request is provable.
+    let answers = request(&fixture, &[(2, 0, 32)]);
+    let Answer::Hash(message) = &answers[0] else {
+        panic!("expected a hashpiece, got {:?}", answers[0]);
+    };
+    assert_eq!((message.index, message.begin), (2, 0));
+    assert_eq!(message.data, fixture.data[2]);
+    let path: Vec<(usize, [u8; 20])> = message
+        .hashes
+        .iter()
+        .map(|node| (node.offset, node.hash))
+        .collect();
+    let width = fixture.hashes.len().next_power_of_two();
+    assert!(metadata::verify_merkle_path(
+        sha1::sha1(&message.data),
+        2,
+        width,
+        &path,
+        fixture.root.unwrap()
+    ));
     std::fs::remove_dir_all(fixture.directory).unwrap();
 }
