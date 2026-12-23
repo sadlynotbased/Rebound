@@ -52,6 +52,8 @@ pub(super) fn request_block(
     )
 }
 
+mod hashpiece;
+use hashpiece::*;
 mod trackers;
 use trackers::*;
 
@@ -143,6 +145,8 @@ pub(super) fn run_peer(
     // Pieces this peer permits while choking us (BEP 6).
     let mut allowed_fast: BTreeSet<u32> = BTreeSet::new();
     let mut peer_pex_id: Option<u8> = None;
+    // BEP 30: the id this peer uses for `Tr_hashpiece` messages it receives.
+    let mut peer_hashpiece_id: Option<u8> = None;
     let mut last_pex = Instant::now()
         .checked_sub(Duration::from_secs(50))
         .unwrap_or_else(Instant::now);
@@ -470,7 +474,8 @@ pub(super) fn run_peer(
                                 },
                             )?;
                         }
-                    } else if serve_request(stream, shared, index, begin, length)? {
+                    } else if serve_piece(stream, shared, peer_hashpiece_id, index, begin, length)?
+                    {
                         shared.note_super_served(connection, index, length);
                         choke.record_upload(connection, length as u64);
                     }
@@ -509,6 +514,7 @@ pub(super) fn run_peer(
                                 )));
                         }
                         peer_is_upload_only = peer_upload_only(&payload);
+                        peer_hashpiece_id = handshake.hashpiece;
                         if let Some(id) = handshake.ut_holepunch {
                             peer_holepunch_id = Some(id);
                             pool.mark_holepunch_support(remote, holepunch_token);

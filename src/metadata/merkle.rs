@@ -1,5 +1,6 @@
 //! Merkle tree helpers for BEP 30 and BEP 52.
 
+use crate::metadata::TorrentInfo;
 use crate::sha1;
 
 /// SHA-256 of `data`, the BEP 52 info hash and Merkle tree digest.
@@ -246,4 +247,50 @@ pub fn merkle_root(leaves: &[[u8; 20]]) -> [u8; 20] {
         level.truncate(width);
     }
     level[0]
+}
+
+/// BEP 30 hash list for `piece`: its own hash, its sibling and its uncles up
+/// to and including the root.
+///
+/// `hashes` holds one SHA-1 hash per piece in piece order; the leaf layer is
+/// padded with the all-zero filler hash to the next power of two, exactly like
+/// [`merkle_root`]. Every returned entry is a `(breadth-first offset, hash)`
+/// pair, the layout a `Tr_hashpiece` message carries: the piece's own hash
+/// first, then the nodes needed to fold it back to offset zero.
+///
+/// Returns `None` when `piece` is outside `hashes` or the padded tree is too
+/// large to address.
+pub fn merkle_path(hashes: &[[u8; 20]], piece: usize) -> Option<Vec<(usize, [u8; 20])>> {
+    let own = *hashes.get(piece)?;
+    let width = hashes.len().checked_next_power_of_two()?;
+    let mut level = hashes.to_vec();
+    level.resize(width, [0u8; 20]);
+    let mut position = piece;
+    let leaf = width.checked_sub(1)?.checked_add(piece)?;
+    let mut path = vec![(leaf, own)];
+    while level.len() > 1 {
+        let base = level.len() - 1;
+        path.push((base.checked_add(position ^ 1)?, level[position ^ 1]));
+        let mut parents = Vec::with_capacity(level.len() / 2);
+        for pair in level.as_chunks::<2>().0 {
+            parents.push(hash_pair(&pair[0], &pair[1]));
+        }
+        level = parents;
+        position /= 2;
+    }
+    // A single leaf is already the root; otherwise append the root itself.
+    if path.last().map(|node| node.0) != Some(0) {
+        path.push((0, level[0]));
+    }
+    Some(path)
+}
+
+impl TorrentInfo {
+    /// BEP 30 hash list for `piece`, from a full list of SHA-1 piece hashes.
+    ///
+    /// This is the free [`merkle_path`] reachable through a type the download
+    /// code already has in scope; `None` means the piece is unknown.
+    pub fn merkle_path(piece_hashes: &[[u8; 20]], piece: usize) -> Option<Vec<(usize, [u8; 20])>> {
+        merkle_path(piece_hashes, piece)
+    }
 }
