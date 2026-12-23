@@ -290,6 +290,102 @@ fn listener_recovers_from_dropped_and_reordered_packets() {
     relay.join().unwrap();
 }
 
+/// Bind an unrelated UDP socket that plays the holepunch target.
+fn punch_target() -> UdpSocket {
+    let target = UdpSocket::bind("127.0.0.1:0").unwrap();
+    target
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    target
+}
+
+/// A punch must leave from the connection's own socket port, not a fresh one:
+/// that port is the NAT mapping the peer was told about.
+#[test]
+fn punch_probes_use_the_connections_socket_port() {
+    let listener = UtpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let client = UtpStream::connect(listener.local_addr(), Duration::from_secs(5)).unwrap();
+    let server = listener.accept().unwrap();
+    let target = punch_target();
+    let target_addr = target.local_addr().unwrap();
+    let local = client.local_addr();
+
+    let sent = client.punch(target_addr, 3).unwrap();
+    assert_eq!(sent, 3);
+    let mut buffer = [0u8; 2048];
+    for _ in 0..sent {
+        let (size, from) = target.recv_from(&mut buffer).unwrap();
+        assert_eq!(from, local, "probe left from a different socket");
+        let packet = Packet::decode(&buffer[..size]).unwrap();
+        assert_eq!(packet.kind, PacketType::Syn);
+    }
+    drop(server);
+    drop(client);
+}
+
+/// An accepted connection shares the listener's socket, so its probes use
+/// the listener's port too.
+#[test]
+fn punch_from_a_shared_connection_uses_the_listener_port() {
+    let listener = UtpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = listener.local_addr();
+    let client = UtpStream::connect(address, Duration::from_secs(5)).unwrap();
+    let server = listener.accept().unwrap();
+    let target = punch_target();
+    let target_addr = target.local_addr().unwrap();
+
+    assert_eq!(server.punch(target_addr, 2).unwrap(), 2);
+    let mut buffer = [0u8; 2048];
+    let (_, from) = target.recv_from(&mut buffer).unwrap();
+    assert_eq!(from.port(), address.port());
+    drop(server);
+    drop(client);
+}
+
+/// The probe count is capped no matter what the caller asks for.
+#[test]
+fn punch_probes_are_bounded() {
+    let listener = UtpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let client = UtpStream::connect(listener.local_addr(), Duration::from_secs(5)).unwrap();
+    let server = listener.accept().unwrap();
+    let target = punch_target();
+    let target_addr = target.local_addr().unwrap();
+
+    let started = Instant::now();
+    assert_eq!(
+        client.punch(target_addr, u32::MAX).unwrap(),
+        MAX_PUNCH_PROBES
+    );
+    // Fire-and-forget: bounded in time as well as in probe count.
+    assert!(started.elapsed() < Duration::from_secs(2));
+    let mut buffer = [0u8; 2048];
+    for _ in 0..MAX_PUNCH_PROBES {
+        target.recv_from(&mut buffer).unwrap();
+    }
+    drop(server);
+    drop(client);
+}
+
+/// The cloneable write half drives the same socket, and no-op requests send
+/// nothing at all.
+#[test]
+fn writer_punches_and_empty_requests_are_ignored() {
+    let listener = UtpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let client = UtpStream::connect(listener.local_addr(), Duration::from_secs(5)).unwrap();
+    let server = listener.accept().unwrap();
+    let target = punch_target();
+    let target_addr = target.local_addr().unwrap();
+
+    assert_eq!(client.punch(target_addr, 0).unwrap(), 0);
+    assert_eq!(client.punch("0.0.0.0:0".parse().unwrap(), 4).unwrap(), 0);
+    assert_eq!(client.writer().punch(target_addr, 1).unwrap(), 1);
+    let mut buffer = [0u8; 2048];
+    let (_, from) = target.recv_from(&mut buffer).unwrap();
+    assert_eq!(from, client.local_addr());
+    drop(server);
+    drop(client);
+}
+
 /// Losing the very first data packet must not shift the whole stream: the
 /// first packet seen out of order must not be accepted as if it were next.
 #[test]
