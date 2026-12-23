@@ -39,7 +39,8 @@ fake-peer integration tests cover the same code paths offline.
 - **uTP**: interop verified against libtorrent for outgoing connections. The
   congestion control is a simplified LEDBAT, not a tuned production one.
 - **BEP 30**: the `hashpiece` message is receive-side only.
-- **BEP 52**: hash exchange is receive-side; some edge cases are bounded but
-  not stress-tested.
+- **BEP 52**: hash exchange works in both directions (request/verify and
+  serve). Serving covers the piece layer only and rejects `length == 1`; some
+  edge cases are bounded but not stress-tested.
 - **BEP 55**: holepunch is best effort behind NAT.
 - **Version**: 0.1.0. No external security audit has been performed.
