@@ -75,17 +75,23 @@ impl Driver {
         outgoing: Receiver<Vec<u8>>,
         incoming: SyncSender<Incoming>,
     ) -> Self {
-        Self::new(
+        let mut driver = Self::new(
             Transport::Connected(socket),
             send_id,
             recv_id,
             // A pure STATE does not consume a sequence number, so the peer's
-            // last confirmed sequence is one before it.
+            // last confirmed sequence is one before it. Verified against
+            // libtorrent.
             peer_seq.wrapping_sub(1),
             peer_window,
             outgoing,
             incoming,
-        )
+        );
+        // The first data packet is the baseline for this direction: since a
+        // STATE does not consume a sequence number, it may reuse the STATE's
+        // sequence number.
+        driver.in_order = None;
+        driver
     }
 
     /// Driver for an accepted connection sharing the listener's socket.
@@ -134,7 +140,10 @@ impl Driver {
             recv_id,
             seq: 2,
             ack: initial_ack,
-            in_order: None,
+            // The peer's first data packet follows the sequence it has
+            // already consumed. Treating the first packet seen as in order
+            // would accept a gap after a lost packet and ack past it.
+            in_order: Some(initial_ack.wrapping_add(1)),
             last_ack: initial_ack,
             last_ack_sent: initial_ack,
             duplicate_acks: 0,

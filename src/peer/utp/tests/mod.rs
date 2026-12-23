@@ -120,7 +120,8 @@ fn transfers_data_over_loopback() {
                     timestamp: 0,
                     timestamp_difference: 0,
                     window: RECEIVE_WINDOW,
-                    seq: reply_seq,
+                    // The STATE above consumed `reply_seq`, so data follows it.
+                    seq: reply_seq + 1,
                     ack: peer_ack,
                     sack: None,
                     payload: b"hi back".to_vec(),
@@ -285,4 +286,86 @@ fn listener_recovers_from_dropped_and_reordered_packets() {
     server.join().unwrap();
     stop.store(true, Ordering::Relaxed);
     relay.join().unwrap();
+}
+
+/// Losing the very first data packet must not shift the whole stream: the
+/// first packet seen out of order must not be accepted as if it were next.
+#[test]
+fn listener_recovers_when_first_data_packet_is_lost() {
+    let listener = UtpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let server_addr = listener.local_addr();
+    let front = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let back = UdpSocket::bind("127.0.0.1:0").unwrap();
+    front
+        .set_read_timeout(Some(Duration::from_millis(1)))
+        .unwrap();
+    back.set_read_timeout(Some(Duration::from_millis(1)))
+        .unwrap();
+    let front_addr = front.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let relay_stop = Arc::clone(&stop);
+    let relay = thread::spawn(move || {
+        let mut client: Option<SocketAddr> = None;
+        let mut data_seen = 0usize;
+        let mut dropped = false;
+        let mut buffer = [0u8; 2048];
+        let is_data = |bytes: &[u8]| {
+            Packet::decode(bytes)
+                .map(|packet| packet.kind == PacketType::Data && !packet.payload.is_empty())
+                .unwrap_or(false)
+        };
+        while !relay_stop.load(Ordering::Relaxed) {
+            if let Ok((size, from)) = front.recv_from(&mut buffer) {
+                client = Some(from);
+                let data = buffer[..size].to_vec();
+                if is_data(&data) {
+                    data_seen += 1;
+                    // Lose only the first data packet; later ones pass.
+                    if data_seen == 1 && !dropped {
+                        dropped = true;
+                        continue;
+                    }
+                }
+                let _ = back.send_to(&data, server_addr);
+            }
+            if let Ok((size, _)) = back.recv_from(&mut buffer) {
+                if let Some(client) = client {
+                    let _ = front.send_to(&buffer[..size], client);
+                }
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    });
+
+    let payload: Vec<u8> = (0..4096).map(|index| (index % 251) as u8).collect();
+    let expected = payload.clone();
+    let expected_len = expected.len();
+    let server = thread::spawn(move || {
+        let mut stream = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        let mut got = Vec::new();
+        let mut buffer = [0u8; 1024];
+        loop {
+            match stream.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(size) => got.extend_from_slice(&buffer[..size]),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => break,
+            }
+            if got.len() >= expected_len {
+                break;
+            }
+        }
+        got
+    });
+
+    let mut client = UtpStream::connect(front_addr, Duration::from_secs(5)).unwrap();
+    client.write_all(&payload).unwrap();
+    let got = server.join().unwrap();
+    drop(client);
+    stop.store(true, Ordering::Relaxed);
+    relay.join().unwrap();
+    assert_eq!(got, expected);
 }
