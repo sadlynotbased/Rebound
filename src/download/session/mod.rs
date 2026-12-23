@@ -594,6 +594,9 @@ pub(super) fn run_peer(
                             .into_iter();
                     while let Some(item) = items.next() {
                         if verify_hash_reply(&item, &header, &hashes) {
+                            // Keep the proven hashes so later peers can be
+                            // served from them too.
+                            record_hash_reply(shared, &header, &hashes);
                             let accepted =
                                 shared
                                     .complete_piece(item.piece, &item.data)
@@ -626,6 +629,11 @@ pub(super) fn run_peer(
                         note_hash_rejected(&mut hash_rejected, item.piece);
                         requeue_hash_piece(shared, item.piece);
                     }
+                }
+                Some(wire::Message::HashRequest(header)) => {
+                    // Another peer wants a Merkle proof from us. Answer with
+                    // bounded work; hash requests are allowed while choked.
+                    serve_hash_request(stream, shared, &header)?;
                 }
                 Some(_) => {}
                 None => {
