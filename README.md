@@ -85,11 +85,11 @@ Implemented: 3 (core), 5-12, 14-17, 19-24, 26-36, 38-55.
 
 Not applicable: 18 (search-engine specification, no client protocol).
 
-Known depth limits: BEP 55 holepunch is best-effort behind NAT (the peer's
-public endpoint is not always known), and some v2 edge cases are bounded but
-not stress-tested. uTP has been verified against libtorrent (qBittorrent) for
-outgoing connections. See `VERIFICATION.md` for what has and has not been
-tested.
+Known depth limits: BEP 55 holepunch remains best-effort behind NAT (a peer's
+public endpoint is only observable by the other side). uTP has been verified
+against libtorrent (qBittorrent); its congestion control follows libtorrent's
+LEDBAT, and holepunch probes are sent from the open uTP connection's own
+socket. See `VERIFICATION.md` for what has and has not been tested.
 
 ## Tests
 
