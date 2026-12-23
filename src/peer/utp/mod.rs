@@ -23,7 +23,7 @@ pub use listener::UtpListener;
 pub use packet::{Packet, PacketType, MTU};
 pub use stream::{UtpStream, UtpWriter};
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Advertised receive buffer.
 const RECEIVE_WINDOW: u32 = 1 << 20;
@@ -34,7 +34,14 @@ const OUTGOING_QUEUE: usize = 64;
 /// Data chunks buffered from a driver before the reader must consume them.
 const DELIVERY_QUEUE: usize = 1024;
 
-/// Microseconds elapsed since `started`, truncated to the uTP timestamp.
-fn micros(started: Instant) -> u32 {
-    started.elapsed().as_micros() as u32
+/// Microseconds since the Unix epoch, truncated to the uTP timestamp width.
+///
+/// uTP timestamps are echoed back as round-trip measurements, so they must
+/// share an epoch with the peer's clock. A process-relative clock (such as
+/// `Instant`) breaks that check, so the wall clock is used.
+fn micros() -> u32 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_micros() as u32)
+        .unwrap_or(0)
 }

@@ -151,13 +151,12 @@ impl UtpStream {
         socket.set_write_timeout(Some(timeout))?;
         let local_addr = socket.local_addr()?;
 
-        let started = Instant::now();
         let recv_id = util::random_u32() as u16;
         let send_id = recv_id.wrapping_add(1);
         let syn = Packet {
             kind: PacketType::Syn,
             connection_id: recv_id,
-            timestamp: micros(started),
+            timestamp: micros(),
             timestamp_difference: 0,
             window: RECEIVE_WINDOW,
             seq: 1,
@@ -169,7 +168,7 @@ impl UtpStream {
 
         let mut buffer = [0u8; 2048];
         let deadline = Instant::now() + timeout;
-        let (peer_seq, peer_window) = loop {
+        let peer_window = loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(io::Error::new(
@@ -186,6 +185,7 @@ impl UtpStream {
                 break (packet.seq, packet.window);
             }
         };
+        let (peer_seq, peer_window) = peer_window;
         socket.set_read_timeout(Some(POLL))?;
 
         let (outgoing_tx, outgoing_rx) = mpsc::sync_channel(OUTGOING_QUEUE);
@@ -194,12 +194,11 @@ impl UtpStream {
             socket,
             send_id,
             recv_id,
+            peer_seq,
             peer_window,
-            started,
             outgoing_rx,
             incoming_tx,
         );
-        let _ = peer_seq;
         let shutdown = driver.shutdown();
         let handle = thread::spawn(move || driver.run());
 

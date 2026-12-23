@@ -59,7 +59,6 @@ pub(super) struct Driver {
     incoming: SyncSender<Incoming>,
     received: BTreeMap<u16, Vec<u8>>,
     buffered: usize,
-    started: Instant,
     last_packet: Instant,
     shutdown: Arc<AtomicBool>,
     eof: bool,
@@ -71,8 +70,8 @@ impl Driver {
         socket: UdpSocket,
         send_id: u16,
         recv_id: u16,
+        peer_seq: u16,
         peer_window: u32,
-        started: Instant,
         outgoing: Receiver<Vec<u8>>,
         incoming: SyncSender<Incoming>,
     ) -> Self {
@@ -80,9 +79,10 @@ impl Driver {
             Transport::Connected(socket),
             send_id,
             recv_id,
-            1,
+            // A pure STATE does not consume a sequence number, so the peer's
+            // last confirmed sequence is one before it.
+            peer_seq.wrapping_sub(1),
             peer_window,
-            started,
             outgoing,
             incoming,
         )
@@ -113,7 +113,6 @@ impl Driver {
             recv_id,
             peer_seq,
             peer_window,
-            Instant::now(),
             outgoing,
             incoming,
         )
@@ -126,7 +125,6 @@ impl Driver {
         recv_id: u16,
         initial_ack: u16,
         peer_window: u32,
-        started: Instant,
         outgoing: Receiver<Vec<u8>>,
         incoming: SyncSender<Incoming>,
     ) -> Self {
@@ -157,7 +155,6 @@ impl Driver {
             incoming,
             received: BTreeMap::new(),
             buffered: 0,
-            started,
             last_packet: Instant::now(),
             shutdown: Arc::new(AtomicBool::new(false)),
             eof: false,
@@ -231,7 +228,7 @@ impl Driver {
         let packet = Packet {
             kind,
             connection_id: self.send_id,
-            timestamp: micros(self.started),
+            timestamp: micros(),
             timestamp_difference: self.reply_micro,
             window: self.receive_window(),
             seq: self.seq,
@@ -252,7 +249,7 @@ impl Driver {
         let packet = Packet {
             kind: PacketType::Data,
             connection_id: self.send_id,
-            timestamp: micros(self.started),
+            timestamp: micros(),
             timestamp_difference: self.reply_micro,
             window: self.receive_window(),
             seq,
@@ -305,7 +302,7 @@ impl Driver {
         self.last_packet = Instant::now();
 
         // One-way delay sample, fed back to the peer in our timestamps.
-        let delay = micros(self.started).wrapping_sub(packet.timestamp);
+        let delay = micros().wrapping_sub(packet.timestamp);
         self.reply_micro = delay;
         let base = *self.base_delay.get_or_insert(delay);
         if delay < base {

@@ -12,7 +12,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Instant;
 
 /// Datagrams buffered per connection between the demultiplexer and its driver.
 const INBOUND_QUEUE: usize = 64;
@@ -84,7 +83,6 @@ fn demultiplex(
     accept: SyncSender<UtpStream>,
     shutdown: Arc<AtomicBool>,
 ) {
-    let started = Instant::now();
     let mut buffer = [0u8; 65536];
     while !shutdown.load(Ordering::Relaxed) {
         match socket.recv_from(&mut buffer) {
@@ -94,7 +92,7 @@ fn demultiplex(
                     continue;
                 };
                 if packet.kind == PacketType::Syn {
-                    accept_syn(&socket, &registry, &accept, &packet, from, started);
+                    accept_syn(&socket, &registry, &accept, &packet, from);
                 } else {
                     dispatch(&registry, &packet, datagram);
                 }
@@ -137,7 +135,6 @@ fn accept_syn(
     accept: &SyncSender<UtpStream>,
     syn: &Packet,
     from: SocketAddr,
-    started: Instant,
 ) {
     let send_id = syn.connection_id;
     let recv_id = send_id.wrapping_add(1);
@@ -149,7 +146,7 @@ fn accept_syn(
         if registry.contains_key(&recv_id) {
             // Duplicate SYN for a live connection: repeat the handshake reply.
             drop(registry);
-            let _ = send_state(socket, from, send_id, syn.seq, 1, started);
+            let _ = send_state(socket, from, send_id, syn.seq, 1);
             return;
         }
         if registry.len() >= MAX_CONNECTIONS {
@@ -172,7 +169,7 @@ fn accept_syn(
 
     // Reply before the driver exists: datagrams from the peer queue up in the
     // socket and are dispatched once the registry entry is in place.
-    let _ = send_state(socket, from, send_id, syn.seq, 1, started);
+    let _ = send_state(socket, from, send_id, syn.seq, 1);
 
     let (outgoing_tx, outgoing_rx) = mpsc::sync_channel(OUTGOING_QUEUE);
     let (delivery_tx, delivery_rx) = mpsc::sync_channel(DELIVERY_QUEUE);
@@ -203,12 +200,11 @@ fn send_state(
     connection_id: u16,
     ack: u16,
     seq: u16,
-    started: Instant,
 ) -> io::Result<()> {
     let packet = Packet {
         kind: PacketType::State,
         connection_id,
-        timestamp: micros(started),
+        timestamp: micros(),
         timestamp_difference: 0,
         window: RECEIVE_WINDOW,
         seq,
