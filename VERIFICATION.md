@@ -37,10 +37,16 @@ fake-peer integration tests cover the same code paths offline.
 ## Known limits
 
 - **uTP**: interop verified against libtorrent for outgoing connections. The
-  congestion control is a simplified LEDBAT, not a tuned production one.
-- **BEP 30**: the `hashpiece` message is receive-side only.
-- **BEP 52**: hash exchange works in both directions (request/verify and
-  serve). Serving covers the piece layer only and rejects `length == 1`; some
-  edge cases are bounded but not stress-tested.
-- **BEP 55**: holepunch is best effort behind NAT.
+  congestion control follows BEP 29's LEDBAT model (2-minute base delay,
+  delay-target window adjustment, slow start), but it is not tuned against a
+  production client's implementation.
+- **BEP 30**: `hashpiece` is sent and received. Sending needs a Merkle torrent
+  with a complete SHA-1 piece-hash list; root-only torrents fall back to plain
+  pieces.
+- **BEP 52**: hash exchange works in both directions. Serving covers the leaf
+  and piece layers (intermediate layers are rejected, as the spec allows), and
+  requests are aligned to spec-compliant lengths. Deep proofs are capped by a
+  work limit.
+- **BEP 55**: holepunch is best effort behind NAT; complete traversal cannot
+  be guaranteed when a peer's public endpoint is unknown.
 - **Version**: 0.1.0. No external security audit has been performed.
