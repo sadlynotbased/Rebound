@@ -164,6 +164,62 @@ fn read_only_nodes_are_kept_out_of_the_routing_table() {
 }
 
 #[test]
+fn get_peers_response_stays_within_a_datagram() {
+    let mut session = Session::open().unwrap();
+    let info_hash = [7u8; 20];
+    let now = Instant::now();
+    let entries = session.stored.entry(info_hash).or_default();
+    for index in 0..300u16 {
+        let address = SocketAddr::from(([10, 0, (index >> 8) as u8, index as u8], 6881));
+        entries.push(StoredPeer {
+            address,
+            seed: false,
+            seen: now,
+        });
+    }
+
+    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    let request = query(
+        "get_peers",
+        "gp",
+        vec![
+            ("id", Value::bytes(vec![1u8; 20])),
+            ("info_hash", Value::bytes(info_hash.to_vec())),
+        ],
+    );
+    let reply = exchange(&mut session, &client, &request);
+    let values = reply
+        .get("r")
+        .and_then(|body| body.get("values"))
+        .and_then(Value::as_list)
+        .expect("peers are returned");
+    assert_eq!(values.len(), MAX_VALUES);
+    assert!(bencode::encode_to_vec(&reply).len() < 4096);
+}
+
+#[test]
+fn ignores_a_response_from_an_address_it_did_not_query() {
+    let mut session = Session::open().unwrap();
+    let queried: SocketAddr = "198.51.100.1:6881".parse().unwrap();
+    let spoofed: SocketAddr = "198.51.100.2:6881".parse().unwrap();
+    let id = compliant_node_id(spoofed);
+    let response = dht_response(7, id, Some("tok"), None);
+    let mut pending = HashMap::new();
+    pending.insert(7u32, queried);
+
+    session.handle(&bencode::encode_to_vec(&response), spoofed, &mut pending);
+
+    // The unqueried source is not trusted, and its transaction id does not
+    // consume the pending query: the real answer can still arrive.
+    assert!(!session.nodes.iter().any(|node| node.address == spoofed));
+    assert!(!session.tokens.contains_key(&spoofed));
+    assert_eq!(pending.get(&7), Some(&queried));
+}
+
+#[test]
 fn discards_tokens_from_read_only_nodes() {
     let mut session = Session::open().unwrap();
     let from: SocketAddr = "198.51.100.7:6881".parse().unwrap();

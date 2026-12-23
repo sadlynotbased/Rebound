@@ -30,9 +30,14 @@ impl Session {
                 let Ok(bytes) = <[u8; 4]>::try_from(transaction) else {
                     return;
                 };
-                if pending.remove(&u32::from_be_bytes(bytes)).is_none() {
+                let transaction = u32::from_be_bytes(bytes);
+                // Only the node we actually queried may answer. Matching the
+                // transaction id alone lets any address spoof a response
+                // (and preempt the honest one by consuming its id).
+                if pending.get(&transaction) != Some(&from) {
                     return;
                 }
+                pending.remove(&transaction);
                 let Some(body) = value.get("r") else {
                     return;
                 };
@@ -206,6 +211,7 @@ impl Session {
                         let values: Vec<Value> = entries
                             .iter()
                             .filter_map(|entry| compact_peer(entry.address).map(Value::Bytes))
+                            .take(MAX_VALUES)
                             .collect();
                         if !values.is_empty() {
                             body.push((b"values".to_vec(), Value::List(values)));

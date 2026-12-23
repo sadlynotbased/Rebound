@@ -41,6 +41,13 @@ pub(super) const MUTABLE_KEY_BYTES: usize = 32;
 pub(super) const MUTABLE_SIGNATURE_BYTES: usize = 64;
 /// Longest salt a mutable item may carry.
 pub(super) const MAX_SALT_BYTES: usize = 64;
+/// Most peer entries returned in one `get_peers` response.
+///
+/// A compact entry is 8 bencoded bytes for IPv4 (21 for IPv6), so this keeps
+/// the datagram small enough to stay unfragmented and fit the 4096-byte
+/// receive buffer most nodes use. The rest of a swarm's peers are discovered
+/// from other nodes.
+pub(super) const MAX_VALUES: usize = 100;
 /// Most info hashes returned by one BEP 51 sample response.
 ///
 /// Fifty hashes are 1000 bytes, leaving room in a UDP datagram for the node id,
