@@ -91,39 +91,49 @@ fn parse_pull(args: &[String]) -> Result<Command, String> {
     let mut no_dht = false;
     let mut seed = false;
     let mut super_seed = false;
+    let mut options_done = false;
     let mut index = 0;
     while index < args.len() {
         let argument = &args[index];
-        match argument.as_str() {
-            "-h" | "--help" => return Ok(Command::Help),
-            "--no-dht" => no_dht = true,
-            "--seed" => seed = true,
-            "--super-seed" => super_seed = true,
-            "-o" | "--output" => {
-                index += 1;
-                let value = args.get(index).ok_or("missing value for -o/--output")?;
-                output = Some(PathBuf::from(value));
-            }
-            _ if argument.starts_with("--output=") => {
-                output = Some(PathBuf::from(&argument["--output=".len()..]));
-            }
-            "--local-data" => {
-                index += 1;
-                let value = args.get(index).ok_or("missing value for --local-data")?;
-                local_data.push(PathBuf::from(value));
-            }
-            _ if argument.starts_with("--local-data=") => {
-                local_data.push(PathBuf::from(&argument["--local-data=".len()..]));
-            }
-            _ if argument.starts_with('-') => {
-                return Err(format!("unknown option '{argument}'"));
-            }
-            _ => {
-                if source.is_some() {
-                    return Err(format!("unexpected argument '{argument}'"));
+        if !options_done {
+            match argument.as_str() {
+                "--" => {
+                    options_done = true;
+                    index += 1;
+                    continue;
                 }
-                source = Some(argument.clone());
+                "-h" | "--help" => return Ok(Command::Help),
+                "--no-dht" => no_dht = true,
+                "--seed" => seed = true,
+                "--super-seed" => super_seed = true,
+                "-o" | "--output" => {
+                    index += 1;
+                    output = Some(PathBuf::from(option_value(args, index, "-o/--output")?));
+                }
+                _ if argument.starts_with("--output=") => {
+                    output = Some(PathBuf::from(&argument["--output=".len()..]));
+                }
+                "--local-data" => {
+                    index += 1;
+                    local_data.push(PathBuf::from(option_value(args, index, "--local-data")?));
+                }
+                _ if argument.starts_with("--local-data=") => {
+                    local_data.push(PathBuf::from(&argument["--local-data=".len()..]));
+                }
+                _ if argument.starts_with('-') => {
+                    return Err(format!("unknown option '{argument}'"));
+                }
+                _ => {
+                    if source.is_some() {
+                        return Err(format!("unexpected argument '{argument}'"));
+                    }
+                    source = Some(argument.clone());
+                }
             }
+        } else if source.is_none() {
+            source = Some(argument.clone());
+        } else {
+            return Err(format!("unexpected argument '{argument}'"));
         }
         index += 1;
     }
@@ -138,32 +148,54 @@ fn parse_pull(args: &[String]) -> Result<Command, String> {
     }))
 }
 
+/// The value of an option at `index`, rejecting a following option.
+fn option_value<'a>(args: &'a [String], index: usize, option: &str) -> Result<&'a str, String> {
+    let value = args
+        .get(index)
+        .ok_or_else(|| format!("missing value for {option}"))?;
+    if value.starts_with('-') {
+        return Err(format!("missing value for {option}"));
+    }
+    Ok(value)
+}
+
 /// Parse `update <torrent file> [-o <path>]`.
 fn parse_update(args: &[String]) -> Result<Command, String> {
     let mut torrent = None;
     let mut output = None;
+    let mut options_done = false;
     let mut index = 0;
     while index < args.len() {
         let argument = &args[index];
-        match argument.as_str() {
-            "-h" | "--help" => return Ok(Command::Help),
-            "-o" | "--output" => {
-                index += 1;
-                let value = args.get(index).ok_or("missing value for -o/--output")?;
-                output = Some(PathBuf::from(value));
-            }
-            _ if argument.starts_with("--output=") => {
-                output = Some(PathBuf::from(&argument["--output=".len()..]));
-            }
-            _ if argument.starts_with('-') => {
-                return Err(format!("unknown option '{argument}'"));
-            }
-            _ => {
-                if torrent.is_some() {
-                    return Err(format!("unexpected argument '{argument}'"));
+        if !options_done {
+            match argument.as_str() {
+                "--" => {
+                    options_done = true;
+                    index += 1;
+                    continue;
                 }
-                torrent = Some(argument.clone());
+                "-h" | "--help" => return Ok(Command::Help),
+                "-o" | "--output" => {
+                    index += 1;
+                    output = Some(PathBuf::from(option_value(args, index, "-o/--output")?));
+                }
+                _ if argument.starts_with("--output=") => {
+                    output = Some(PathBuf::from(&argument["--output=".len()..]));
+                }
+                _ if argument.starts_with('-') => {
+                    return Err(format!("unknown option '{argument}'"));
+                }
+                _ => {
+                    if torrent.is_some() {
+                        return Err(format!("unexpected argument '{argument}'"));
+                    }
+                    torrent = Some(argument.clone());
+                }
             }
+        } else if torrent.is_none() {
+            torrent = Some(argument.clone());
+        } else {
+            return Err(format!("unexpected argument '{argument}'"));
         }
         index += 1;
     }
@@ -175,28 +207,39 @@ fn parse_update(args: &[String]) -> Result<Command, String> {
 fn parse_rss(args: &[String]) -> Result<Command, String> {
     let mut feed = None;
     let mut output = None;
+    let mut options_done = false;
     let mut index = 0;
     while index < args.len() {
         let argument = &args[index];
-        match argument.as_str() {
-            "-h" | "--help" => return Ok(Command::Help),
-            "-o" | "--output" => {
-                index += 1;
-                let value = args.get(index).ok_or("missing value for -o/--output")?;
-                output = Some(PathBuf::from(value));
-            }
-            _ if argument.starts_with("--output=") => {
-                output = Some(PathBuf::from(&argument["--output=".len()..]));
-            }
-            _ if argument.starts_with('-') => {
-                return Err(format!("unknown option '{argument}'"));
-            }
-            _ => {
-                if feed.is_some() {
-                    return Err(format!("unexpected argument '{argument}'"));
+        if !options_done {
+            match argument.as_str() {
+                "--" => {
+                    options_done = true;
+                    index += 1;
+                    continue;
                 }
-                feed = Some(argument.clone());
+                "-h" | "--help" => return Ok(Command::Help),
+                "-o" | "--output" => {
+                    index += 1;
+                    output = Some(PathBuf::from(option_value(args, index, "-o/--output")?));
+                }
+                _ if argument.starts_with("--output=") => {
+                    output = Some(PathBuf::from(&argument["--output=".len()..]));
+                }
+                _ if argument.starts_with('-') => {
+                    return Err(format!("unknown option '{argument}'"));
+                }
+                _ => {
+                    if feed.is_some() {
+                        return Err(format!("unexpected argument '{argument}'"));
+                    }
+                    feed = Some(argument.clone());
+                }
             }
+        } else if feed.is_none() {
+            feed = Some(argument.clone());
+        } else {
+            return Err(format!("unexpected argument '{argument}'"));
         }
         index += 1;
     }
@@ -206,19 +249,25 @@ fn parse_rss(args: &[String]) -> Result<Command, String> {
 
 fn parse_meta(args: &[String]) -> Result<Command, String> {
     let mut source = None;
+    let mut options_done = false;
     for argument in args {
-        match argument.as_str() {
-            "-h" | "--help" => return Ok(Command::Help),
-            _ if argument.starts_with('-') => {
-                return Err(format!("unknown option '{argument}'"));
-            }
-            _ => {
-                if source.is_some() {
-                    return Err(format!("unexpected argument '{argument}'"));
+        if !options_done {
+            match argument.as_str() {
+                "--" => {
+                    options_done = true;
+                    continue;
                 }
-                source = Some(argument.clone());
+                "-h" | "--help" => return Ok(Command::Help),
+                _ if argument.starts_with('-') => {
+                    return Err(format!("unknown option '{argument}'"));
+                }
+                _ => {}
             }
         }
+        if source.is_some() {
+            return Err(format!("unexpected argument '{argument}'"));
+        }
+        source = Some(argument.clone());
     }
     let source = source.ok_or("missing magnet link or torrent file (try 'reb --help')")?;
     Ok(Command::Meta(MetaArgs { source }))

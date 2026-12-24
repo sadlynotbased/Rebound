@@ -169,3 +169,45 @@ fn errors() {
     assert!(parse(&args(&["pull", "magnet:x", "magnet:y"])).is_err());
     assert!(parse(&args(&["frobnicate"])).is_err());
 }
+
+#[test]
+fn an_option_is_not_swallowed_as_another_options_value() {
+    assert!(parse(&args(&["pull", "-o", "--seed", "magnet:x"])).is_err());
+    assert!(parse(&args(&["pull", "magnet:x", "--local-data", "--no-dht"])).is_err());
+    assert!(parse(&args(&["update", "-o", "--output=x", "a.torrent"])).is_err());
+    assert!(parse(&args(&["rss", "-o", "--bogus", "feed"])).is_err());
+    // The equals form still accepts a value that starts with '-'.
+    assert!(parse(&args(&["pull", "--output=-dir", "magnet:x"])).is_ok());
+}
+
+#[test]
+fn double_dash_ends_options() {
+    let parsed = parse(&args(&["pull", "--", "-weird-name"])).unwrap();
+    assert_eq!(
+        parsed,
+        Command::Pull(PullArgs {
+            source: "-weird-name".to_string(),
+            output: None,
+            local_data: Vec::new(),
+            no_dht: false,
+            seed: false,
+            super_seed: false,
+        })
+    );
+    assert_eq!(
+        parse(&args(&["meta", "--", "--help"])).unwrap(),
+        Command::Meta(MetaArgs {
+            source: "--help".to_string(),
+        })
+    );
+    assert_eq!(
+        parse(&args(&["rss", "--", "-feed"])).unwrap(),
+        Command::Rss(RssArgs {
+            feed: "-feed".to_string(),
+            output: None,
+        })
+    );
+    // After `--` an option is an ordinary (extra) argument.
+    assert!(parse(&args(&["update", "--", "a.torrent", "-o"])).is_err());
+    assert!(parse(&args(&["pull", "--"])).is_err());
+}
