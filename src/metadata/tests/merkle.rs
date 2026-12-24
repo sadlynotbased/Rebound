@@ -57,6 +57,19 @@ fn rejects_piece_layers_with_the_wrong_count() {
 }
 
 #[test]
+fn rejects_a_piece_count_above_the_cap() {
+    // A tiny info dictionary can claim an enormous piece count; it must be
+    // refused before any per-piece allocation.
+    let encoded = bencode::encode_to_vec(&merkle_info([0x5a; 20], MAX_PIECE_COUNT + 1, 1));
+    assert!(matches!(
+        parse_info(&encoded),
+        Err(MetadataError::Inconsistent(_))
+    ));
+    let encoded = bencode::encode_to_vec(&merkle_info([0x5a; 20], MAX_PIECE_COUNT, 1));
+    assert!(parse_info(&encoded).is_ok());
+}
+
+#[test]
 fn rejects_a_root_hash_that_is_not_twenty_bytes() {
     let value = Value::dict([
         ("name", Value::text("bad.bin")),
