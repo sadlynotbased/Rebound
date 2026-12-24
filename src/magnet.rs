@@ -10,6 +10,10 @@
 use crate::util;
 use std::fmt;
 
+/// Most file indices a `so` parameter may expand to, bounding memory and time
+/// for a hostile range such as `so=0-18446744073709551615`.
+const MAX_SELECT_ONLY: usize = 1 << 16;
+
 /// A parsed magnet link.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Magnet {
@@ -70,18 +74,25 @@ impl Magnet {
     }
 }
 
+/// Whether `uri` starts with a `magnet:` scheme, ignoring ASCII case and
+/// leading whitespace.
+pub fn is_magnet(uri: &str) -> bool {
+    uri.trim_start()
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("magnet:"))
+}
+
 /// Parse a `magnet:?xt=urn:btih:...` URI.
 pub fn parse(uri: &str) -> Result<Magnet, MagnetError> {
     let trimmed = uri.trim();
-    let is_magnet = trimmed
-        .get(..7)
-        .map(|prefix| prefix.eq_ignore_ascii_case("magnet:"))
-        .unwrap_or(false);
-    if !is_magnet {
+    if !is_magnet(trimmed) {
         return Err(MagnetError::NotAMagnet);
     }
 
     let rest = trimmed[7..].strip_prefix('?').unwrap_or(&trimmed[7..]);
+    // A fragment is not part of the query string; without this a trailing
+    // `#...` would be parsed as part of the last parameter.
+    let rest = rest.split_once('#').map_or(rest, |(before, _)| before);
     let mut info_hash = None;
     let mut info_hash_v2 = None;
     let mut display_name = None;
@@ -118,7 +129,10 @@ pub fn parse(uri: &str) -> Result<Magnet, MagnetError> {
                     trackers.push(tracker);
                 }
             }
-            "so" => select_only.extend(parse_select_only(value)),
+            "so" => {
+                let bytes = util::percent_decode(value);
+                select_only.extend(parse_select_only(&String::from_utf8_lossy(&bytes)));
+            }
             "ws" => push_source(&mut web_seeds, value),
             "xs" => push_source(&mut exact_sources, value),
             "as" => push_source(&mut acceptable_sources, value),
@@ -169,11 +183,16 @@ fn truncate_v2(hash: &[u8; 32]) -> [u8; 20] {
 fn parse_select_only(value: &str) -> Vec<usize> {
     let mut indices = Vec::new();
     for item in value.split(',') {
+        if indices.len() >= MAX_SELECT_ONLY {
+            break;
+        }
         let item = item.trim();
         if let Some((start, end)) = item.split_once('-') {
             if let (Ok(start), Ok(end)) = (start.parse::<usize>(), end.parse::<usize>()) {
                 if start <= end {
-                    indices.extend(start..=end);
+                    let room = MAX_SELECT_ONLY - indices.len();
+                    // `take` keeps a huge range from ever being materialized.
+                    indices.extend((start..=end).take(room));
                 }
             }
         } else if let Ok(index) = item.parse::<usize>() {

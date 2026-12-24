@@ -108,3 +108,37 @@ fn ignores_malformed_select_only_items() {
     let magnet = parse(&format!("magnet:?xt=urn:btih:{HEX}&so=abc,-1,3-1,2-,4,2-3")).unwrap();
     assert_eq!(magnet.select_only, Some(vec![2, 3, 4]));
 }
+
+#[test]
+fn select_only_ranges_are_capped() {
+    // This used to try to materialize usize::MAX entries.
+    let magnet = parse(&format!("magnet:?xt=urn:btih:{HEX}&so=0-{}", usize::MAX)).unwrap();
+    let selection = magnet.select_only.unwrap();
+    assert_eq!(selection.len(), MAX_SELECT_ONLY);
+    assert_eq!(selection.first(), Some(&0));
+    assert_eq!(selection.last(), Some(&(MAX_SELECT_ONLY - 1)));
+}
+
+#[test]
+fn select_only_is_percent_decoded() {
+    let magnet = parse(&format!("magnet:?xt=urn:btih:{HEX}&so=0%2C2-4")).unwrap();
+    assert_eq!(magnet.select_only, Some(vec![0, 2, 3, 4]));
+}
+
+#[test]
+fn a_fragment_is_not_part_of_the_last_parameter() {
+    let magnet = parse(&format!(
+        "magnet:?xt=urn:btih:{HEX}&so=0-2#fragment&tr=http%3A%2F%2Fevil.example"
+    ))
+    .unwrap();
+    assert_eq!(magnet.select_only, Some(vec![0, 1, 2]));
+    assert!(magnet.trackers.is_empty());
+}
+
+#[test]
+fn recognizes_the_magnet_scheme_case_insensitively() {
+    assert!(is_magnet("magnet:?xt=urn:btih:00"));
+    assert!(is_magnet("  MAGNET:?xt=urn:btih:00"));
+    assert!(!is_magnet("http://example.com/x.torrent"));
+    assert!(!is_magnet("magnet"));
+}
