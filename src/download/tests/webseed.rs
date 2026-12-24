@@ -104,6 +104,21 @@ fn web_seed_directory_url_gets_the_name_and_path() {
 }
 
 #[test]
+fn single_file_web_seed_directory_appends_the_torrent_name() {
+    // BEP 19: only a trailing slash means "directory"; then the name is the
+    // file inside it, encoded as one segment.
+    assert_eq!(
+        single_file_web_seed_url("http://mirror.example/pub/", "na me.bin"),
+        "http://mirror.example/pub/na%20me.bin"
+    );
+    // A URL that names the file already stays untouched.
+    assert_eq!(
+        single_file_web_seed_url("http://mirror.example/pub/file.bin", "ignored"),
+        "http://mirror.example/pub/file.bin"
+    );
+}
+
+#[test]
 fn web_seed_base_url_without_a_slash_is_a_directory_too() {
     assert_eq!(
         web_seed_file_url("http://mirror.example/pub", "test", Path::new("a/b.bin")),
@@ -338,6 +353,7 @@ fn shared_for(info: &TorrentInfo, storage: Storage) -> Arc<Shared> {
         num_pieces,
         wanted,
         have: Mutex::new(Bitfield::new(num_pieces)),
+        servable: all_pieces(num_pieces),
         availability: Mutex::new(vec![0; num_pieces]),
         queue: Mutex::new(queue),
         storage: Mutex::new(storage),

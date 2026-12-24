@@ -71,6 +71,21 @@ pub(super) fn multi_web_seed_sources(info: &TorrentInfo, urls: &[String]) -> Vec
         .collect()
 }
 
+/// URL of a single-file web seed (BEP 19).
+///
+/// A URL ending in `/` names the directory that holds the file, so the
+/// torrent's name is appended (percent-encoded). Any other URL already names
+/// the file itself and is used unchanged.
+pub(super) fn single_file_web_seed_url(base: &str, name: &str) -> String {
+    if !base.ends_with('/') {
+        return base.to_string();
+    }
+    let mut url = String::with_capacity(base.len() + name.len());
+    url.push_str(base);
+    percent_encode_segment(name, &mut url);
+    url
+}
+
 /// URL of one file below a web-seed root folder (BEP 19).
 ///
 /// A URL ending in `/` is the root itself, so the torrent name and the file's
@@ -191,7 +206,15 @@ where
 }
 
 /// Verify a fetched piece against its hash and write it to disk.
+///
+/// A web seed cannot prove a piece the way a peer can with a Merkle hash
+/// exchange, so a piece with no immediate hash is only accepted when the
+/// final root check will still run (never with a BEP 53 selection, which
+/// disables those checks).
 pub(super) fn accept_piece(piece: u32, data: &[u8], shared: &Shared) -> Result<(), String> {
+    if !shared.has_immediate_hash(piece) && !shared.defers_root_check() {
+        return Err("piece has no hash that can verify it".to_string());
+    }
     if !shared.verify_piece(piece, data) {
         return Err("piece hash mismatch".to_string());
     }
