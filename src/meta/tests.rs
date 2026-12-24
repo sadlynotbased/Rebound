@@ -76,6 +76,12 @@ fn loads_magnets_and_torrent_paths() {
 }
 
 #[test]
+fn loads_a_magnet_scheme_case_insensitively() {
+    let source = load("MAGNET:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567").unwrap();
+    assert!(matches!(source, Source::Magnet(_)));
+}
+
+#[test]
 fn formats_sizes() {
     assert_eq!(human_size(999), "999 bytes");
     assert_eq!(human_size(1_500), "1.50 KB");

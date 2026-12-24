@@ -13,7 +13,7 @@ pub enum Source {
 
 /// Load a magnet URI or a `.torrent` file path.
 pub fn load(input: &str) -> Result<Source, String> {
-    if input.trim_start().starts_with("magnet:") {
+    if crate::magnet::is_magnet(input) {
         crate::magnet::parse(input)
             .map(Source::Magnet)
             .map_err(|error| error.to_string())

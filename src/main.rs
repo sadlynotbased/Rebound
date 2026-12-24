@@ -42,7 +42,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 super_seed: pull.super_seed,
                 ..Options::default()
             };
-            if pull.source.trim_start().starts_with("magnet:") {
+            if magnet::is_magnet(&pull.source) {
                 if !pull.local_data.is_empty() {
                     eprintln!(
                         "local data matching needs a .torrent file; ignoring --local-data for a magnet"
@@ -131,21 +131,44 @@ fn print_torrent_feed(entries: &[feed::TorrentFeedEntry]) {
     }
 }
 
-/// Fetch the newest entry's `.torrent` and hand it to the download engine.
+/// Where the newest feed entry points.
+#[derive(Debug, PartialEq, Eq)]
+enum NewestTarget {
+    Magnet(String),
+    Torrent(String),
+}
+
+/// Classify the newest entry's link: magnet links skip the `.torrent` fetch.
+fn newest_target(entry: &feed::TorrentFeedEntry) -> NewestTarget {
+    if magnet::is_magnet(&entry.torrent_url) {
+        NewestTarget::Magnet(entry.torrent_url.clone())
+    } else {
+        NewestTarget::Torrent(entry.torrent_url.clone())
+    }
+}
+
+/// Fetch the newest entry and hand it to the download engine.
 fn download_newest(entries: &[feed::TorrentFeedEntry], output: PathBuf) -> Result<(), String> {
     let entry = feed::latest_torrent_feed(entries).ok_or("the feed has no torrent entries")?;
-    let fetched =
-        feed::fetch_feed(&entry.torrent_url, FEED_LIMIT).map_err(|error| error.to_string())?;
-    let bytes = fetched
-        .into_iter()
-        .find_map(|fetched| fetched.torrent)
-        .ok_or_else(|| format!("'{}' did not return a torrent", entry.torrent_url))?;
-    let torrent = torrent::parse(&bytes).map_err(|error| error.to_string())?;
     let options = Options {
         output: Some(output),
         ..Options::default()
     };
-    download::run_torrent(&torrent, &options, &[]).map_err(|error| error.to_string())
+    match newest_target(entry) {
+        NewestTarget::Magnet(url) => {
+            let magnet = magnet::parse(&url).map_err(|error| error.to_string())?;
+            download::run(&magnet, &options).map_err(|error| error.to_string())
+        }
+        NewestTarget::Torrent(url) => {
+            let fetched = feed::fetch_feed(&url, FEED_LIMIT).map_err(|error| error.to_string())?;
+            let bytes = fetched
+                .into_iter()
+                .find_map(|fetched| fetched.torrent)
+                .ok_or_else(|| format!("'{url}' did not return a torrent"))?;
+            let torrent = torrent::parse(&bytes).map_err(|error| error.to_string())?;
+            download::run_torrent(&torrent, &options, &[]).map_err(|error| error.to_string())
+        }
+    }
 }
 
 /// Format a byte count with binary units.
@@ -161,5 +184,36 @@ fn human_size(bytes: u64) -> String {
         format!("{bytes} B")
     } else {
         format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(url: &str) -> feed::TorrentFeedEntry {
+        feed::TorrentFeedEntry {
+            title: None,
+            torrent_url: url.to_string(),
+            length: None,
+            published: None,
+        }
+    }
+
+    #[test]
+    fn newest_entry_is_dispatched_by_url_kind() {
+        assert_eq!(
+            newest_target(&entry("magnet:?xt=urn:btih:00")),
+            NewestTarget::Magnet("magnet:?xt=urn:btih:00".to_string())
+        );
+        // The scheme check is case-insensitive, like magnet::parse.
+        assert_eq!(
+            newest_target(&entry("MAGNET:?xt=urn:btih:00")),
+            NewestTarget::Magnet("MAGNET:?xt=urn:btih:00".to_string())
+        );
+        assert_eq!(
+            newest_target(&entry("https://example.com/update.torrent")),
+            NewestTarget::Torrent("https://example.com/update.torrent".to_string())
+        );
     }
 }
