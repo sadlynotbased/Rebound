@@ -76,3 +76,31 @@ fn upload_counters_accumulate() {
     manager.record_upload(1, 50);
     assert_eq!(manager.uploaded(), 150);
 }
+
+/// The optimistic slot rotates every interval even when no peer's download
+/// rate changed, so the same peer cannot keep it forever.
+#[test]
+fn optimistic_slot_rotates_when_rankings_are_unchanged() {
+    let manager = ChokeManager::with_slots(0);
+    for peer in 0..3 {
+        manager.register(peer);
+        manager.set_interested(peer, true);
+    }
+    let mut chosen = Vec::new();
+    for _ in 0..3 {
+        // Re-add the same deltas so the ranking is identical every round.
+        manager.record_download(0, 300);
+        manager.record_download(1, 200);
+        manager.record_download(2, 100);
+        {
+            let mut state = manager.state.lock().unwrap();
+            state.last_rechoke = None;
+            state.optimistic_since = Instant::now()
+                .checked_sub(OPTIMISTIC_INTERVAL + Duration::from_secs(1))
+                .unwrap();
+        }
+        let _ = manager.should_unchoke(0);
+        chosen.push(manager.state.lock().unwrap().optimistic.unwrap());
+    }
+    assert_eq!(chosen, vec![0, 1, 2]);
+}

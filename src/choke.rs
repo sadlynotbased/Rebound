@@ -30,6 +30,9 @@ struct State {
     last_rechoke: Option<Instant>,
     optimistic: Option<u64>,
     optimistic_since: Instant,
+    /// Round-robin position for picking the optimistic peer, so an unchanged
+    /// ranking still rotates the slot to a different peer every interval.
+    optimistic_cursor: usize,
 }
 
 impl State {
@@ -79,11 +82,17 @@ impl State {
             }
         }
         if self.optimistic.is_none() {
-            if let Some(candidate) = ranking
+            let candidates: Vec<u64> = ranking
                 .iter()
                 .map(|(id, _)| *id)
-                .find(|id| !unchoked.contains(id))
-            {
+                .filter(|id| !unchoked.contains(id))
+                .collect();
+            if !candidates.is_empty() {
+                // Rotate instead of always taking the first candidate: with
+                // unchanged rankings the same peer would keep the slot.
+                let index = self.optimistic_cursor % candidates.len();
+                self.optimistic_cursor = self.optimistic_cursor.wrapping_add(1);
+                let candidate = candidates[index];
                 self.optimistic = Some(candidate);
                 self.optimistic_since = now;
                 unchoked.insert(candidate);
@@ -114,6 +123,7 @@ impl ChokeManager {
                 last_rechoke: None,
                 optimistic: None,
                 optimistic_since: Instant::now(),
+                optimistic_cursor: 0,
             }),
             slots,
         }
