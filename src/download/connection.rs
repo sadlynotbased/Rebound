@@ -207,6 +207,7 @@ pub(super) fn peer_worker(
 
     let connection = next_connection_id();
     choke.register(connection);
+    diagnostics::note_connection(connection, address);
     let mut peer_has: Option<Bitfield> = None;
     let _ = run_peer(
         &mut stream,
@@ -221,6 +222,7 @@ pub(super) fn peer_worker(
         Some(&slot),
     );
     choke.unregister(connection);
+    diagnostics::forget_connection(connection);
     duplicates.unregister(&slot);
 }
 

@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 
 mod claim;
 mod connection;
+mod diagnostics;
 mod engine;
 mod holepunch;
 mod lan;
@@ -50,6 +51,7 @@ mod workers;
 
 use claim::*;
 use connection::*;
+use diagnostics::*;
 use engine::*;
 use holepunch::*;
 use lan::*;
