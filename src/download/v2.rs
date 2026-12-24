@@ -428,12 +428,19 @@ impl DiskLeaves<'_, '_> {
         let local = position % leaves;
         let piece = self.anchor.checked_add(file_piece)?;
         let piece_len = self.shared.piece_len(piece as u32) as usize;
-        let file_bytes = self.entry.file_bytes(piece_len);
+        // `entry` is the anchor piece, but its `file_offset` only describes
+        // that one position. Every position has its own offset in the file.
+        let file_offset = file_piece as u64 * self.shared.piece_length;
+        let file_bytes = self
+            .entry
+            .file_length
+            .saturating_sub(file_offset)
+            .min(piece_len as u64) as usize;
         let start = local * metadata::V2_BLOCK_SIZE;
         if start >= file_bytes {
             return Some([0u8; 32]);
         }
-        if !self.have.get(piece) {
+        if !self.have.get(piece) || !self.shared.servable.get(piece) {
             return None;
         }
         let end = start
@@ -818,6 +825,13 @@ impl Bep52 {
         let block = metadata::V2_BLOCK_SIZE as u64;
         let piece_length = info.piece_length;
         if piece_length < block || !piece_length.is_multiple_of(block) {
+            return None;
+        }
+        // Metadata parsing enforces the same caps; keep the allocation below
+        // safe even for a directly constructed TorrentInfo.
+        if piece_length > metadata::MAX_PIECE_LENGTH
+            || info.piece_count() as u64 > metadata::MAX_PIECE_COUNT
+        {
             return None;
         }
         let leaves = (piece_length / block) as usize;
