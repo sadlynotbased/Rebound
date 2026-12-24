@@ -114,6 +114,40 @@ fn selection_discards_unselected_files() {
 }
 
 #[test]
+fn create_extends_a_short_file_but_never_truncates_a_long_one() {
+    let dir = temp_dir("resize");
+    let short = dir.join("short.bin");
+    let long = dir.join("long.bin");
+    fs::write(&short, b"ab").unwrap();
+    fs::write(&long, vec![0x7fu8; 32]).unwrap();
+    let info = info(
+        vec![
+            FileEntry {
+                path: short.clone(),
+                length: 8,
+                padding: false,
+            },
+            FileEntry {
+                path: long.clone(),
+                length: 8,
+                padding: false,
+            },
+        ],
+        true,
+    );
+    let mut storage = Storage::create(&dir, &info).unwrap();
+    // The short file grew to the torrent length.
+    assert_eq!(fs::metadata(&short).unwrap().len(), 8);
+    // The longer file kept its size and its tail.
+    assert_eq!(fs::metadata(&long).unwrap().len(), 32);
+    storage.write_at(8, b"12345678").unwrap();
+    storage.flush().unwrap();
+    assert_eq!(&fs::read(&long).unwrap()[..8], b"12345678");
+    assert_eq!(&fs::read(&long).unwrap()[8..], &[0x7f; 24]);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn rejects_writes_past_the_end() {
     let dir = temp_dir("bounds");
     let output = dir.join("out.bin");

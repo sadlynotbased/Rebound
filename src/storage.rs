@@ -65,7 +65,11 @@ impl Storage {
                     .read(true)
                     .write(true)
                     .open(&path)?;
-                file.set_len(entry.length)?;
+                // Never truncate a file that is already longer: it may hold
+                // data from an earlier run. Only grow it to the torrent's size.
+                if file.metadata()?.len() < entry.length {
+                    file.set_len(entry.length)?;
+                }
                 Some(file)
             };
             slots.push(Slot {
