@@ -15,59 +15,81 @@ impl TorrentFile {
         let Ok(value) = bencode::decode(&self.info) else {
             return Vec::new();
         };
-        let mut files = Vec::new();
+        let piece_length = value
+            .get("piece length")
+            .and_then(Value::as_int)
+            .filter(|length| *length > 0)
+            .map(|length| length as u64);
+        // Collect every entry first (padding included) so each file keeps its
+        // offset in the torrent's byte stream.
+        let mut entries: Vec<(String, u64, bool)> = Vec::new();
         if let Some(length) = value.get("length").and_then(Value::as_int) {
             if length >= 0 {
                 if let Some(name) = value.get("name").and_then(Value::as_bytes) {
                     let path = String::from_utf8_lossy(name).into_owned();
                     if !path.is_empty() {
-                        files.push(NeededFile {
-                            path,
-                            length: length as u64,
-                            pieces: Vec::new(),
-                        });
+                        entries.push((path, length as u64, false));
                     }
                 }
             }
-            return files;
-        }
-        let Some(entries) = value.get("files").and_then(Value::as_list) else {
-            return files;
-        };
-        for entry in entries {
-            let Some(length) = entry
-                .get("length")
-                .and_then(Value::as_int)
-                .filter(|length| *length >= 0)
-            else {
-                continue;
-            };
-            // BEP 47 padding files are part of the byte stream but are not
-            // stored, so there is no local data to re-use for them.
-            let padding = entry
-                .get("attr")
-                .and_then(Value::as_str)
-                .map(|attr| attr.contains('p'))
-                .unwrap_or(false);
-            if padding {
-                continue;
+        } else if let Some(files) = value.get("files").and_then(Value::as_list) {
+            for entry in files {
+                let Some(length) = entry
+                    .get("length")
+                    .and_then(Value::as_int)
+                    .filter(|length| *length >= 0)
+                else {
+                    continue;
+                };
+                let Some(components) = entry.get("path").and_then(Value::as_list) else {
+                    continue;
+                };
+                let path = components
+                    .iter()
+                    .filter_map(Value::as_bytes)
+                    .map(|component| String::from_utf8_lossy(component).into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                if path.is_empty() {
+                    continue;
+                }
+                // BEP 47 padding files are part of the byte stream but are
+                // not stored, so there is no local data to re-use for them.
+                let padding = entry
+                    .get("attr")
+                    .and_then(Value::as_str)
+                    .map(|attr| attr.contains('p'))
+                    .unwrap_or(false);
+                entries.push((path, length as u64, padding));
             }
-            let Some(components) = entry.get("path").and_then(Value::as_list) else {
-                continue;
-            };
-            let path = components
-                .iter()
-                .filter_map(Value::as_bytes)
-                .map(|component| String::from_utf8_lossy(component).into_owned())
-                .collect::<Vec<_>>()
-                .join("/");
-            if !path.is_empty() {
+        }
+        let total = entries
+            .iter()
+            .fold(0u64, |sum, (_, length, _)| sum.saturating_add(*length));
+        let hashes = piece_hashes(&value, piece_length, total);
+        let mut files = Vec::new();
+        let mut start = 0u64;
+        for (path, length, padding) in entries {
+            let end = start.saturating_add(length);
+            if !padding {
+                let pieces = match (piece_length, hashes.as_deref()) {
+                    (Some(piece_length), Some(hashes)) if length > 0 => {
+                        let first = (start / piece_length) as usize;
+                        let last = ((end - 1) / piece_length) as usize;
+                        hashes
+                            .get(first..=last)
+                            .map(<[[u8; 20]]>::to_vec)
+                            .unwrap_or_default()
+                    }
+                    _ => Vec::new(),
+                };
                 files.push(NeededFile {
                     path,
-                    length: length as u64,
-                    pieces: Vec::new(),
+                    length,
+                    pieces,
                 });
             }
+            start = end;
         }
         files
     }
@@ -180,12 +202,44 @@ fn hints_match(torrent: &TorrentFile, local: &LocalTorrent) -> bool {
             .any(|collection| local.collections.contains(collection))
 }
 
+/// The SHA-1 piece hashes of an info dictionary, when they are complete.
+///
+/// A `pieces` field that does not cover the whole byte stream exactly is
+/// ignored: comparing a truncated list against a file would claim matches
+/// that were never verified.
+fn piece_hashes(value: &Value, piece_length: Option<u64>, total: u64) -> Option<Vec<[u8; 20]>> {
+    let piece_length = piece_length?;
+    let bytes = value.get("pieces").and_then(Value::as_bytes)?;
+    if !bytes.len().is_multiple_of(20) {
+        return None;
+    }
+    if bytes.len() as u64 / 20 != total.div_ceil(piece_length) {
+        return None;
+    }
+    Some(
+        bytes
+            .as_chunks::<20>()
+            .0
+            .iter()
+            .map(|chunk| {
+                let mut hash = [0u8; 20];
+                hash.copy_from_slice(chunk);
+                hash
+            })
+            .collect(),
+    )
+}
+
 /// Match one needed file against one local file.
 ///
 /// Returns `None` when the names differ or when both sides know their piece
 /// hashes and none of them overlap. Files with the same name are otherwise
 /// suspected to be related, so a size mismatch still reports the overlap as
 /// partially re-usable.
+///
+/// A file only counts as `whole` (and can therefore make the download
+/// skippable) when its content is verified: both sides know piece hashes and
+/// every needed piece is present locally. Name and size alone are not proof.
 pub fn match_file(needed: &NeededFile, local: &LocalFile) -> Option<FileMatch> {
     if !same_file_name(&needed.path, &local.path) {
         return None;
@@ -193,7 +247,8 @@ pub fn match_file(needed: &NeededFile, local: &LocalFile) -> Option<FileMatch> {
     let shared_pieces = shared_pieces(&needed.pieces, &local.pieces);
     let pieces_known = !needed.pieces.is_empty() && !local.pieces.is_empty();
     let same_length = needed.length == local.length;
-    let whole = same_length && (!pieces_known || shared_pieces > 0);
+    let whole = same_length
+        && (needed.length == 0 || (pieces_known && shared_pieces == needed.pieces.len()));
     let matched_bytes = if whole {
         needed.length
     } else if pieces_known && shared_pieces == 0 {

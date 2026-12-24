@@ -468,7 +468,36 @@ fn lists_info_files_for_matching() {
 }
 
 #[test]
-fn matches_exact_local_file_and_skips_torrent() {
+fn file_entries_carry_the_piece_hashes_covering_each_file() {
+    let info = Value::dict([
+        ("name", Value::text("root")),
+        ("piece length", Value::int(8)),
+        (
+            "pieces",
+            Value::bytes([[0x11u8; 20], [0x22u8; 20]].concat()),
+        ),
+        (
+            "files",
+            Value::list(vec![
+                Value::dict([
+                    ("length", Value::int(8)),
+                    ("path", Value::list(vec![Value::text("a.bin")])),
+                ]),
+                Value::dict([
+                    ("length", Value::int(8)),
+                    ("path", Value::list(vec![Value::text("b.bin")])),
+                ]),
+            ]),
+        ),
+    ]);
+    let torrent = parse(&bencode::encode_to_vec(&Value::dict([("info", info)]))).unwrap();
+    let entries = torrent.file_entries();
+    assert_eq!(entries[0].pieces, vec![[0x11; 20]]);
+    assert_eq!(entries[1].pieces, vec![[0x22; 20]]);
+}
+
+#[test]
+fn same_name_and_size_alone_cannot_skip_a_torrent() {
     let hash = [7u8; 20];
     let torrent = hint_torrent(&[("video/ep1.mkv", 100)], &[hash], &[]);
     let local = LocalTorrent {
@@ -483,9 +512,54 @@ fn matches_exact_local_file_and_skips_torrent() {
     };
     let result = torrent.match_local(&[local]);
     assert_eq!(result.files.len(), 1);
-    assert!(result.files[0].whole);
+    // Without hashes the content is unverified: it is re-usable, not whole.
+    assert!(!result.files[0].whole);
     assert_eq!(result.files[0].matched_bytes, 100);
+    assert!(!result.can_skip);
+}
+
+#[test]
+fn matching_piece_hashes_make_a_file_whole() {
+    let hash = [7u8; 20];
+    let torrent = hint_torrent(&[("video/ep1.mkv", 100)], &[hash], &[]);
+    let local = LocalTorrent {
+        info_hash: hash,
+        similar: Vec::new(),
+        collections: Vec::new(),
+        files: vec![LocalFile {
+            path: "video/ep1.mkv".into(),
+            length: 100,
+            pieces: vec![[1u8; 20], [2u8; 20]],
+        }],
+    };
+    let needed = vec![NeededFile {
+        path: "video/ep1.mkv".into(),
+        length: 100,
+        pieces: vec![[1u8; 20], [2u8; 20]],
+    }];
+    let result = match_local_data(&torrent, &needed, &[local]);
+    assert!(result.files[0].whole);
     assert!(result.can_skip);
+
+    // One shared hash is not enough: the content may differ.
+    let needed = vec![NeededFile {
+        path: "video/ep1.mkv".into(),
+        length: 100,
+        pieces: vec![[1u8; 20], [3u8; 20]],
+    }];
+    let local = LocalTorrent {
+        info_hash: hash,
+        similar: Vec::new(),
+        collections: Vec::new(),
+        files: vec![LocalFile {
+            path: "video/ep1.mkv".into(),
+            length: 100,
+            pieces: vec![[1u8; 20], [2u8; 20]],
+        }],
+    };
+    let result = match_local_data(&torrent, &needed, &[local]);
+    assert!(!result.files[0].whole);
+    assert!(!result.can_skip);
 }
 
 #[test]
@@ -583,7 +657,9 @@ fn matches_by_collection_and_symmetric_hints() {
             pieces: Vec::new(),
         }],
     };
-    assert!(torrent.match_local(&[by_collection]).can_skip);
+    // Matching hints list the file, but without piece hashes it is not
+    // verified and the download is not skipped.
+    assert!(!torrent.match_local(&[by_collection]).can_skip);
 
     // A previously added torrent can point at the new one.
     let torrent = hint_torrent(&[("ep1.mkv", 10)], &[], &[]);
@@ -597,5 +673,5 @@ fn matches_by_collection_and_symmetric_hints() {
             pieces: Vec::new(),
         }],
     };
-    assert!(torrent.match_local(&[by_symmetry]).can_skip);
+    assert!(!torrent.match_local(&[by_symmetry]).can_skip);
 }
