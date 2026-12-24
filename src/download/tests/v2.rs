@@ -67,6 +67,74 @@ fn a_late_duplicate_piece_does_not_overwrite_the_recorded_leaf() {
 }
 
 #[test]
+fn an_unproven_web_seed_piece_is_refused_without_a_final_root_check() {
+    let mut fixture = v2_fixture("unproven", 2, &[true, true]);
+    let data = fixture.data[0].clone();
+    let shared = Arc::get_mut(&mut fixture.shared).expect("sole reference");
+    // A BEP 53 selection disables the deferred root check.
+    shared.v2_leaves = None;
+    let result = accept_piece(0, &data, shared);
+    assert!(result.is_err(), "an unverifiable piece must not complete");
+    assert!(!shared.have.lock().unwrap().get(0));
+    std::fs::remove_dir_all(&fixture.directory).unwrap();
+}
+
+#[test]
+fn bep52_refuses_metadata_above_the_allocation_caps() {
+    let huge_piece = metadata::MAX_PIECE_LENGTH * 2;
+    let info = TorrentInfo {
+        name: "big.bin".to_string(),
+        piece_length: huge_piece,
+        pieces: Vec::new(),
+        files: vec![metadata::FileEntry {
+            path: PathBuf::from("big.bin"),
+            length: huge_piece,
+            padding: false,
+        }],
+        is_multi: false,
+        total_length: huge_piece,
+        private: false,
+    };
+    let v2 = V2Info {
+        meta_version: Some(2),
+        files: vec![metadata::V2FileEntry {
+            path: PathBuf::from("big.bin"),
+            length: huge_piece,
+            pieces_root: Some([1; 32]),
+        }],
+        piece_layers: BTreeMap::new(),
+    };
+    assert!(Bep52::new([0x99; 32], &info, &v2).is_none());
+
+    // A piece count just above the cap is refused before the per-piece map.
+    let piece_length = metadata::V2_BLOCK_SIZE as u64;
+    let length = (metadata::MAX_PIECE_COUNT + 1) * piece_length;
+    let info = TorrentInfo {
+        name: "many.bin".to_string(),
+        piece_length,
+        pieces: Vec::new(),
+        files: vec![metadata::FileEntry {
+            path: PathBuf::from("many.bin"),
+            length,
+            padding: false,
+        }],
+        is_multi: false,
+        total_length: length,
+        private: false,
+    };
+    let v2 = V2Info {
+        meta_version: Some(2),
+        files: vec![metadata::V2FileEntry {
+            path: PathBuf::from("many.bin"),
+            length,
+            pieces_root: Some([1; 32]),
+        }],
+        piece_layers: BTreeMap::new(),
+    };
+    assert!(Bep52::new([0x99; 32], &info, &v2).is_none());
+}
+
+#[test]
 fn v2_only_uses_the_truncated_hash_for_discovery() {
     let full = [0x5au8; 32];
     let truncated = handshake::truncate_sha256(&full);
@@ -125,6 +193,28 @@ fn v2_piece_hashes_verify_against_piece_layers() {
         .unwrap()
         .unwrap();
     let bep = Bep52::new([0x99; 32], &info, &v2_info).unwrap();
+
+    // A selection is only allowed when every wanted piece has a layer hash:
+    // without layers the final root check (which a selection disables) is the
+    // only verification left.
+    let wanted = bits(&[true, true]);
+    assert!(selection_is_verifiable(
+        &wanted,
+        false,
+        None,
+        Some(&bep),
+        true
+    ));
+    let mut without_layers = v2_info.clone();
+    without_layers.piece_layers.clear();
+    let unproven = Bep52::new([0x99; 32], &info, &without_layers).unwrap();
+    assert!(!selection_is_verifiable(
+        &wanted,
+        false,
+        None,
+        Some(&unproven),
+        true
+    ));
 
     let entry0 = bep.pieces[0].as_ref().unwrap();
     let entry1 = bep.pieces[1].as_ref().unwrap();
@@ -246,6 +336,7 @@ fn v2_fixture_with(
         num_pieces: piece_count,
         wanted: wanted_bits,
         have: Mutex::new(Bitfield::new(piece_count)),
+        servable: all_pieces(piece_count),
         availability: Mutex::new(vec![0; piece_count]),
         queue: Mutex::new(queue),
         storage: Mutex::new(storage),
@@ -1102,6 +1193,7 @@ impl ServingFixture {
             num_pieces: piece_count,
             wanted: Bitfield::new(piece_count),
             have: Mutex::new(have_bits),
+            servable: all_pieces(piece_count),
             availability: Mutex::new(vec![0; piece_count]),
             queue: Mutex::new(VecDeque::new()),
             storage: Mutex::new(storage),
@@ -1246,6 +1338,141 @@ fn serving_leaf_layer_works_for_a_single_piece_file() {
     let hashes = hash_reply(&fixture.shared, &header).expect("single-piece leaf request is served");
     assert_valid_served(&fixture, header, &hashes);
     fixture.cleanup();
+}
+
+#[test]
+fn leaf_hashes_use_each_positions_own_file_offset() {
+    let block = metadata::V2_BLOCK_SIZE;
+    let piece_length = 4 * block as u64;
+    // The first file is one full piece plus a short tail; a second file
+    // follows after the alignment padding.
+    let a_length = piece_length + 100;
+    let b_length = piece_length;
+    let a_data: Vec<u8> = (0..a_length as usize)
+        .map(|index| (index % 251) as u8)
+        .collect();
+    let b_data: Vec<u8> = (0..b_length as usize)
+        .map(|index| (index % 241) as u8)
+        .collect();
+    let block_hash = |data: &[u8], index: usize| {
+        let start = index * block;
+        let end = (start + block).min(data.len());
+        metadata::sha256(&data[start..end])
+    };
+    let a_leaves: Vec<[u8; 32]> = (0..(a_length as usize).div_ceil(block))
+        .map(|index| block_hash(&a_data, index))
+        .collect();
+    let a_piece0 = metadata::merkle_root_v2(&a_leaves[..4]);
+    // Piece 1 holds only the 100-byte tail; the remaining leaves are filler.
+    let mut piece1_leaves = vec![[0u8; 32]; 4];
+    piece1_leaves[0] = a_leaves[4];
+    let a_piece1 = metadata::merkle_root_v2(&piece1_leaves);
+    let a_root = metadata::merkle_root_v2(&[a_piece0, a_piece1]);
+    let b_leaves: Vec<[u8; 32]> = (0..4).map(|index| block_hash(&b_data, index)).collect();
+    let b_root = metadata::merkle_root_v2(&b_leaves);
+
+    let padding = piece_length - a_length % piece_length;
+    let info = TorrentInfo {
+        name: "multi".to_string(),
+        piece_length,
+        pieces: Vec::new(),
+        files: vec![
+            metadata::FileEntry {
+                path: PathBuf::from("a.bin"),
+                length: a_length,
+                padding: false,
+            },
+            metadata::FileEntry {
+                path: PathBuf::from(".pad"),
+                length: padding,
+                padding: true,
+            },
+            metadata::FileEntry {
+                path: PathBuf::from("b.bin"),
+                length: b_length,
+                padding: false,
+            },
+        ],
+        is_multi: true,
+        total_length: a_length + padding + b_length,
+        private: false,
+    };
+    let v2_info = V2Info {
+        meta_version: Some(2),
+        files: vec![
+            metadata::V2FileEntry {
+                path: PathBuf::from("a.bin"),
+                length: a_length,
+                pieces_root: Some(a_root),
+            },
+            metadata::V2FileEntry {
+                path: PathBuf::from("b.bin"),
+                length: b_length,
+                pieces_root: Some(b_root),
+            },
+        ],
+        piece_layers: BTreeMap::from([(a_root, vec![a_piece0, a_piece1])]),
+    };
+    let bep = Bep52::new([0x99; 32], &info, &v2_info).expect("v2 piece mapping");
+    // Three pieces: two of A, one of B.
+    assert_eq!(bep.pieces.len(), 3);
+
+    let directory = std::env::temp_dir().join(format!("rebound-offset-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let mut storage = Storage::create(&directory, &info).unwrap();
+    storage.write_at(0, &a_data).unwrap();
+    storage.write_at(2 * piece_length, &b_data).unwrap();
+    storage.flush().unwrap();
+
+    let now = Instant::now();
+    let shared = Arc::new(Shared {
+        info_hash: [1; 20],
+        private: false,
+        info_hash_v2: Some([0x99; 32]),
+        v2_only: true,
+        v2_pieces: bep.pieces,
+        v2_layers: v2_info.piece_layers,
+        v2_leaves: Some(Mutex::new(vec![
+            Some(a_piece0),
+            Some(a_piece1),
+            Some(b_root),
+        ])),
+        pieces: Vec::new(),
+        has_piece_hashes: false,
+        merkle_root: None,
+        merkle_leaves: None,
+        piece_length,
+        total_length: info.total_length,
+        num_pieces: 3,
+        wanted: all_pieces(3),
+        have: Mutex::new(all_pieces(3)),
+        servable: all_pieces(3),
+        availability: Mutex::new(vec![0; 3]),
+        queue: Mutex::new(VecDeque::new()),
+        storage: Mutex::new(storage),
+        downloaded: AtomicU64::new(0),
+        initial_downloaded: 0,
+        started: now,
+        speed: Mutex::new(SpeedMeter::new(now, 0)),
+        remaining: AtomicUsize::new(0),
+        finished: AtomicBool::new(false),
+        last_report: Mutex::new(now),
+        last_progress: Mutex::new(now),
+        super_seed: None,
+    });
+
+    // Leaves 4 and 5 are the first two leaves of A's second piece. Leaf 4
+    // covers only the 100-byte tail, and leaf 5 is past the end of A.
+    let header = hash_header(a_root, 0, 4, 2, 1);
+    let hashes = hash_reply(&shared, &header).expect("leaf range is served");
+    assert_eq!(
+        hashes[0],
+        metadata::sha256(&a_data[piece_length as usize..]),
+        "the tail is hashed with its own offset, not the anchor's"
+    );
+    assert_eq!(hashes[1], [0u8; 32], "leaves past the file are zero filler");
+    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]
