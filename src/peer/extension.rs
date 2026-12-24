@@ -110,6 +110,8 @@ pub fn encode_handshake(metadata_size: Option<usize>) -> Vec<u8> {
 /// Decode a peer's extension handshake.
 pub fn decode_handshake(payload: &[u8]) -> Result<Handshake, ExtensionError> {
     let value = bencode::decode(payload)?;
+    // BEP 10 reserves id 0 to mean "not supported", so a zero is never a
+    // usable extension id.
     let metadata_size = value
         .get("metadata_size")
         .and_then(Value::as_int)
@@ -119,27 +121,32 @@ pub fn decode_handshake(payload: &[u8]) -> Result<Handshake, ExtensionError> {
         .get("m")
         .and_then(|map| map.get(UT_METADATA))
         .and_then(Value::as_int)
-        .and_then(|id| u8::try_from(id).ok());
+        .and_then(|id| u8::try_from(id).ok())
+        .filter(|id| *id != 0);
     let ut_pex = value
         .get("m")
         .and_then(|map| map.get(UT_PEX))
         .and_then(Value::as_int)
-        .and_then(|id| u8::try_from(id).ok());
+        .and_then(|id| u8::try_from(id).ok())
+        .filter(|id| *id != 0);
     let ut_holepunch = value
         .get("m")
         .and_then(|map| map.get(UT_HOLEPUNCH))
         .and_then(Value::as_int)
-        .and_then(|id| u8::try_from(id).ok());
+        .and_then(|id| u8::try_from(id).ok())
+        .filter(|id| *id != 0);
     let hashpiece = value
         .get("m")
         .and_then(|map| map.get(TR_HASHPIECE))
         .and_then(Value::as_int)
-        .and_then(|id| u8::try_from(id).ok());
+        .and_then(|id| u8::try_from(id).ok())
+        .filter(|id| *id != 0);
     let tex = value
         .get("m")
         .and_then(|map| map.get(LT_TEX))
         .and_then(Value::as_int)
-        .and_then(|id| u8::try_from(id).ok());
+        .and_then(|id| u8::try_from(id).ok())
+        .filter(|id| *id != 0);
     let tracker_hash = value
         .get("tr")
         .and_then(Value::as_bytes)

@@ -325,3 +325,31 @@ fn rejects_unknown_messages() {
         Err(ExtensionError::UnknownMessage(9))
     ));
 }
+
+/// BEP 10 reserves extension id 0 for "not supported".
+#[test]
+fn extension_id_zero_means_not_supported() {
+    let payload = bencode::encode_to_vec(&Value::dict([(
+        "m",
+        Value::dict([
+            (UT_METADATA, Value::int(0)),
+            (UT_PEX, Value::int(0)),
+            (UT_HOLEPUNCH, Value::int(0)),
+            (TR_HASHPIECE, Value::int(0)),
+            (LT_TEX, Value::int(0)),
+        ]),
+    )]));
+    let decoded = decode_handshake(&payload).unwrap();
+    assert_eq!(decoded.ut_metadata, None);
+    assert_eq!(decoded.ut_pex, None);
+    assert_eq!(decoded.ut_holepunch, None);
+    assert_eq!(decoded.hashpiece, None);
+    assert_eq!(decoded.tex, None);
+
+    // A nonzero id is still usable.
+    let payload = bencode::encode_to_vec(&Value::dict([(
+        "m",
+        Value::dict([(UT_METADATA, Value::int(3))]),
+    )]));
+    assert_eq!(decode_handshake(&payload).unwrap().ut_metadata, Some(3));
+}
