@@ -12,7 +12,8 @@ A complete client for the BitTorrent protocol suite: v1 and v2 torrents,
 magnet links, trackers, the Mainline DHT, peer exchange, MSE/PE encryption,
 uTP, web seeds, uploading and seeding, resume, and local discovery. Every BEP
 in the official index has an implementation except BEP 18, which specifies a
-search-engine website rather than a client protocol.
+search-engine website rather than a client protocol. Per-BEP coverage is
+tabulated in [`COVERAGE.md`](COVERAGE.md).
 
 ## Build
 
@@ -80,18 +81,6 @@ arriving and duplicates stalled claims near the end of the download, verifies
 piece hashes, writes at the piece's offset and serves upload requests on the
 same connection. Metadata is fetched from many peers in parallel and the first
 success wins.
-
-## BEP coverage
-
-Implemented: 3 (core), 5-12, 14-17, 19-24, 26-36, 38-55.
-
-Not applicable: 18 (search-engine specification, no client protocol).
-
-Known depth limits: BEP 55 holepunch remains best-effort behind NAT (a peer's
-public endpoint is only observable by the other side). uTP has been verified
-against libtorrent (qBittorrent); its congestion control follows libtorrent's
-LEDBAT, and holepunch probes are sent from the open uTP connection's own
-socket. See `VERIFICATION.md` for what has and has not been tested.
 
 ## Tests
 
