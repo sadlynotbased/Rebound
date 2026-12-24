@@ -8,8 +8,8 @@ use super::{micros, Command, MAX_PUNCH_PROBES, OUTGOING_QUEUE, RECEIVE_WINDOW};
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, TryRecvError};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -23,7 +23,9 @@ pub(super) enum Incoming {
     Closed,
 }
 
+/// A sent packet waiting for its cumulative ACK.
 struct Unacked {
+    seq: u16,
     data: Vec<u8>,
     sent_at: Instant,
     retransmits: u32,
@@ -39,7 +41,9 @@ pub(super) struct Driver {
     last_ack: u16,
     last_ack_sent: u16,
     duplicate_acks: u32,
-    unacked: BTreeMap<u16, Unacked>,
+    /// Sent packets in send order, oldest first. A map keyed by the 16-bit
+    /// sequence number would reorder them after a wrap.
+    unacked: VecDeque<Unacked>,
     cur_window: u32,
     peer_window: u32,
     congestion: Congestion,
@@ -52,7 +56,10 @@ pub(super) struct Driver {
     current: Vec<u8>,
     outgoing: Receiver<Vec<u8>>,
     commands: Receiver<Command>,
-    incoming: SyncSender<Incoming>,
+    incoming: Sender<Incoming>,
+    /// Bytes handed to the application but not read from it yet. They still
+    /// occupy the receive window even though they left the driver's buffers.
+    delivered: Arc<AtomicUsize>,
     received: BTreeMap<u16, Vec<u8>>,
     buffered: usize,
     last_packet: Instant,
@@ -71,9 +78,10 @@ impl Driver {
         peer_window: u32,
         outgoing: Receiver<Vec<u8>>,
         commands: Receiver<Command>,
-        incoming: SyncSender<Incoming>,
+        incoming: Sender<Incoming>,
+        delivered: Arc<AtomicUsize>,
     ) -> Self {
-        let mut driver = Self::new(
+        Self::new(
             Transport::Connected(socket),
             send_id,
             recv_id,
@@ -82,15 +90,13 @@ impl Driver {
             // libtorrent.
             peer_seq.wrapping_sub(1),
             peer_window,
+            // The SYN consumed sequence 1.
+            2,
             outgoing,
             commands,
             incoming,
-        );
-        // The first data packet is the baseline for this direction: since a
-        // STATE does not consume a sequence number, it may reuse the STATE's
-        // sequence number.
-        driver.in_order = None;
-        driver
+            delivered,
+        )
     }
 
     /// Driver for an accepted connection sharing the listener's socket.
@@ -106,7 +112,8 @@ impl Driver {
         peer_window: u32,
         outgoing: Receiver<Vec<u8>>,
         commands: Receiver<Command>,
-        incoming: SyncSender<Incoming>,
+        incoming: Sender<Incoming>,
+        delivered: Arc<AtomicUsize>,
     ) -> Self {
         Self::new(
             Transport::Shared {
@@ -119,9 +126,13 @@ impl Driver {
             recv_id,
             peer_seq,
             peer_window,
+            // The handshake STATE was sent with sequence 1 and, like any
+            // STATE, did not consume it: the first DATA reuses that number.
+            1,
             outgoing,
             commands,
             incoming,
+            delivered,
         )
     }
 
@@ -132,24 +143,29 @@ impl Driver {
         recv_id: u16,
         initial_ack: u16,
         peer_window: u32,
+        first_seq: u16,
         outgoing: Receiver<Vec<u8>>,
         commands: Receiver<Command>,
-        incoming: SyncSender<Incoming>,
+        incoming: Sender<Incoming>,
+        delivered: Arc<AtomicUsize>,
     ) -> Self {
         Driver {
             transport,
             send_id,
             recv_id,
-            seq: 2,
+            seq: first_seq,
             ack: initial_ack,
             // The peer's first data packet follows the sequence it has
             // already consumed. Treating the first packet seen as in order
             // would accept a gap after a lost packet and ack past it.
             in_order: Some(initial_ack.wrapping_add(1)),
-            last_ack: initial_ack,
+            // ACKs the peer sends acknowledge *our* packets, so the initial
+            // cumulative point is one before our first sequence number (not
+            // the peer's, whose sequence space is independent).
+            last_ack: first_seq.wrapping_sub(1),
             last_ack_sent: initial_ack,
             duplicate_acks: 0,
-            unacked: BTreeMap::new(),
+            unacked: VecDeque::new(),
             cur_window: 0,
             peer_window,
             congestion: Congestion::new(),
@@ -163,6 +179,7 @@ impl Driver {
             outgoing,
             commands,
             incoming,
+            delivered,
             received: BTreeMap::new(),
             buffered: 0,
             last_packet: Instant::now(),
@@ -178,10 +195,19 @@ impl Driver {
 
     pub(super) fn run(mut self) {
         let mut buffer = [0u8; 65536];
+        // Set when the owner asked to stop: the connection first drains its
+        // queued and unacknowledged data, then sends FIN.
+        let mut drain_deadline: Option<Instant> = None;
         loop {
-            if self.shutdown.load(Ordering::Relaxed) {
-                let _ = self.send_packet(PacketType::Fin, &[], true);
-                break;
+            if drain_deadline.is_none() && self.shutdown.load(Ordering::Relaxed) {
+                self.drain_outgoing();
+                drain_deadline = Some(Instant::now() + IDLE_TIMEOUT);
+            }
+            if let Some(deadline) = drain_deadline {
+                if self.drained() || Instant::now() >= deadline {
+                    let _ = self.send_packet(PacketType::Fin, &[], true);
+                    break;
+                }
             }
             match self.transport.recv(&mut buffer) {
                 Ok(size) => {
@@ -202,16 +228,36 @@ impl Driver {
             }
 
             self.service_commands();
-            self.pull_outgoing();
+            if drain_deadline.is_none() {
+                self.pull_outgoing();
+            }
             self.send_pending();
             self.check_timeouts();
 
-            if self.eof || self.last_packet.elapsed() > IDLE_TIMEOUT {
+            if self.eof {
+                break;
+            }
+            if drain_deadline.is_none() && self.last_packet.elapsed() > IDLE_TIMEOUT {
                 break;
             }
         }
         self.transport.unregister(self.recv_id);
-        let _ = self.incoming.try_send(Incoming::Closed);
+        let _ = self.incoming.send(Incoming::Closed);
+    }
+
+    /// Whether everything written has been sent and acknowledged.
+    fn drained(&self) -> bool {
+        self.unacked.is_empty() && self.queue.is_empty() && self.current.is_empty()
+    }
+
+    /// Move everything already written into the send queue, ignoring the
+    /// usual queue cap: no new data will be accepted after this.
+    fn drain_outgoing(&mut self) {
+        while let Ok(chunk) = self.outgoing.try_recv() {
+            if !chunk.is_empty() {
+                self.queue.push_back(chunk);
+            }
+        }
     }
 
     /// Run requests queued by the stream or writer, never blocking the loop.
@@ -285,7 +331,10 @@ impl Driver {
     }
 
     fn receive_window(&self) -> u32 {
-        (RECEIVE_WINDOW as usize).saturating_sub(self.buffered) as u32
+        let unread = self.delivered.load(Ordering::Relaxed) as u32;
+        RECEIVE_WINDOW
+            .saturating_sub(self.buffered as u32)
+            .saturating_sub(unread)
     }
 
     fn send_packet(&mut self, kind: PacketType, payload: &[u8], advance: bool) -> io::Result<()> {
@@ -335,7 +384,10 @@ impl Driver {
                     None => break,
                 }
             }
-            let window = self.congestion.cwnd().min(self.peer_window).max(MTU as u32);
+            // The peer's advertised window is authoritative: a zero window
+            // means it cannot take a single byte, however large our own
+            // congestion window is.
+            let window = self.congestion.cwnd().min(self.peer_window);
             let allowed = window.saturating_sub(self.cur_window);
             if (allowed as usize) < 150 {
                 break;
@@ -350,14 +402,12 @@ impl Driver {
                 break;
             }
             self.seq = self.seq.wrapping_add(1);
-            self.unacked.insert(
+            self.unacked.push_back(Unacked {
                 seq,
-                Unacked {
-                    data: payload,
-                    sent_at: Instant::now(),
-                    retransmits: 0,
-                },
-            );
+                data: payload,
+                sent_at: Instant::now(),
+                retransmits: 0,
+            });
             self.cur_window += size as u32;
         }
     }
@@ -371,9 +421,8 @@ impl Driver {
         let delay = micros().wrapping_sub(packet.timestamp);
         self.reply_micro = delay;
         self.congestion.observe_delay(now, delay);
-        if packet.window > 0 {
-            self.peer_window = packet.window;
-        }
+        // Record zero too: it is a flow-control signal, not an absent value.
+        self.peer_window = packet.window;
 
         let mut duplicate = false;
         match packet.kind {
@@ -396,11 +445,22 @@ impl Driver {
     }
 
     /// Queue data for the reader without ever blocking the driver.
+    ///
+    /// The delivery channel is unbounded, but the receive window accounts for
+    /// bytes queued here, so a slow reader applies backpressure to the peer
+    /// instead of closing the connection.
     fn deliver(&mut self, message: Incoming) {
-        if self.incoming.try_send(message).is_err() {
-            // The reader is gone or too slow: close instead of buffering
-            // without bound or deadlocking on a full channel.
+        let bytes = match &message {
+            Incoming::Data(data) => data.len(),
+            Incoming::Closed => 0,
+        };
+        if self.incoming.send(message).is_err() {
+            // The reader is gone: nothing can consume the stream any more.
             self.eof = true;
+            return;
+        }
+        if bytes > 0 {
+            self.delivered.fetch_add(bytes, Ordering::Relaxed);
         }
     }
 
@@ -417,9 +477,12 @@ impl Driver {
             None => seq,
         };
         // Never buffer beyond the advertised window or the reorder limit.
+        // Bytes already handed to the application still count against the
+        // window until it reads them.
+        let unread = self.delivered.load(Ordering::Relaxed);
         if self.received.contains_key(&seq)
             || self.received.len() >= MAX_REORDERED
-            || self.buffered + payload.len() > RECEIVE_WINDOW as usize
+            || self.buffered + unread + payload.len() > RECEIVE_WINDOW as usize
         {
             return true;
         }
@@ -451,13 +514,17 @@ impl Driver {
             }
             return;
         }
+        if seq_before(ack, self.last_ack) {
+            // A stale ACK: never let the cumulative point move backwards.
+            return;
+        }
         self.last_ack = ack;
         self.duplicate_acks = 0;
-        while let Some((&seq, _)) = self.unacked.first_key_value() {
-            if seq_before(ack, seq) {
+        while let Some(front) = self.unacked.front() {
+            if seq_before(ack, front.seq) {
                 break;
             }
-            let packet = self.unacked.remove(&seq).unwrap();
+            let packet = self.unacked.pop_front().unwrap();
             self.cur_window = self.cur_window.saturating_sub(packet.data.len() as u32);
             self.on_packet_acked(&packet);
         }
@@ -484,42 +551,47 @@ impl Driver {
     }
 
     fn retransmit_oldest(&mut self) {
-        let Some((&seq, packet)) = self.unacked.iter().next() else {
+        let Some(front) = self.unacked.front() else {
             return;
         };
-        if packet.retransmits >= 8 {
+        if front.retransmits >= 8 {
             self.eof = true;
             return;
         }
-        let data = packet.data.clone();
+        let seq = front.seq;
+        let data = front.data.clone();
         if self.send_data(seq, &data).is_ok() {
-            if let Some(packet) = self.unacked.get_mut(&seq) {
-                packet.sent_at = Instant::now();
-                packet.retransmits += 1;
+            if let Some(front) = self.unacked.front_mut() {
+                front.sent_at = Instant::now();
+                front.retransmits += 1;
             }
         }
         self.congestion.on_loss();
     }
 
     fn check_timeouts(&mut self) {
-        let Some((&seq, packet)) = self.unacked.iter().next() else {
+        let Some(front) = self.unacked.front() else {
             return;
         };
-        if packet.sent_at.elapsed().as_secs_f64() * 1000.0 < self.timeout_ms {
+        if front.sent_at.elapsed().as_secs_f64() * 1000.0 < self.timeout_ms {
             return;
         }
-        if packet.retransmits >= 8 {
+        if front.retransmits >= 8 {
             self.eof = true;
             return;
         }
-        let data = packet.data.clone();
+        let seq = front.seq;
+        let data = front.data.clone();
         if self.send_data(seq, &data).is_ok() {
-            if let Some(packet) = self.unacked.get_mut(&seq) {
-                packet.sent_at = Instant::now();
-                packet.retransmits += 1;
+            if let Some(front) = self.unacked.front_mut() {
+                front.sent_at = Instant::now();
+                front.retransmits += 1;
             }
         }
         self.timeout_ms = (self.timeout_ms * 2.0).min(60_000.0);
         self.congestion.on_loss();
     }
 }
+
+#[cfg(test)]
+mod tests;

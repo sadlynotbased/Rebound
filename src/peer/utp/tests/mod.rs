@@ -101,6 +101,9 @@ fn transfers_data_over_loopback() {
             if packet.kind != PacketType::Data {
                 continue;
             }
+            // Data from the initiator carries the connection id one above
+            // the SYN's, as libtorrent expects.
+            assert_eq!(packet.connection_id, connection_id.wrapping_add(1));
             let peer_ack = packet.seq;
             received.extend_from_slice(&packet.payload);
             let ack = Packet {
@@ -122,8 +125,9 @@ fn transfers_data_over_loopback() {
                     timestamp: 0,
                     timestamp_difference: 0,
                     window: RECEIVE_WINDOW,
-                    // The STATE above consumed `reply_seq`, so data follows it.
-                    seq: reply_seq + 1,
+                    // A STATE does not consume a sequence number, so the
+                    // first DATA reuses the STATE's sequence.
+                    seq: reply_seq,
                     ack: peer_ack,
                     sack: None,
                     payload: b"hi back".to_vec(),
@@ -466,4 +470,39 @@ fn listener_recovers_when_first_data_packet_is_lost() {
     stop.store(true, Ordering::Relaxed);
     relay.join().unwrap();
     assert_eq!(got, expected);
+}
+
+/// A slow reader must not lose its connection: data delivered to the
+/// application still counts against the receive window, so the driver applies
+/// backpressure instead of closing when the reader falls behind.
+#[test]
+fn slow_reader_keeps_the_connection_open() {
+    let listener = UtpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = listener.local_addr();
+    const BYTES: usize = 1100;
+    let (written_tx, written_rx) = std::sync::mpsc::sync_channel(1);
+    let server = thread::spawn(move || {
+        let mut stream = listener.accept().unwrap();
+        // One small write per byte: more messages than the old bounded
+        // delivery channel could hold. Pacing keeps the UDP queues from
+        // overflowing, so the test measures delivery backpressure rather
+        // than loss recovery.
+        for _ in 0..BYTES {
+            stream.write_all(&[0x7e]).unwrap();
+            thread::sleep(Duration::from_micros(200));
+        }
+        written_tx.send(()).unwrap();
+        // Wait for the reader to finish before closing.
+        let mut tail = [0u8; 1];
+        let _ = stream.read(&mut tail);
+    });
+    let mut client = UtpStream::connect(address, Duration::from_secs(5)).unwrap();
+    written_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    // Let the driver deliver the backlog while nobody is reading.
+    thread::sleep(Duration::from_millis(100));
+    let mut got = vec![0u8; BYTES];
+    client.read_exact(&mut got).unwrap();
+    assert_eq!(got, vec![0x7e; BYTES]);
+    drop(client);
+    server.join().unwrap();
 }

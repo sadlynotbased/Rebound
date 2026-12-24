@@ -34,8 +34,6 @@ const RECEIVE_WINDOW: u32 = 1 << 20;
 const POLL: Duration = Duration::from_millis(10);
 /// Chunks buffered from the application before writes start blocking.
 const OUTGOING_QUEUE: usize = 64;
-/// Data chunks buffered from a driver before the reader must consume them.
-const DELIVERY_QUEUE: usize = 1024;
 
 /// Commands a stream or writer sends to its own driver thread.
 pub(super) enum Command {

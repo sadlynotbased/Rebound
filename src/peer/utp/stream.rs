@@ -3,13 +3,13 @@
 use super::driver::{Driver, Incoming};
 use super::packet::{Packet, PacketType};
 use super::{
-    micros, Command, COMMAND_QUEUE, DELIVERY_QUEUE, MAX_PUNCH_PROBES, OUTGOING_QUEUE, POLL,
-    PUNCH_TIMEOUT, RECEIVE_WINDOW,
+    micros, Command, COMMAND_QUEUE, MAX_PUNCH_PROBES, OUTGOING_QUEUE, POLL, PUNCH_TIMEOUT,
+    RECEIVE_WINDOW,
 };
 use crate::util;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -48,6 +48,9 @@ pub struct UtpStream {
     commands: SyncSender<Command>,
     pending: Vec<u8>,
     pending_offset: usize,
+    /// Bytes delivered by the driver but not yet read here, shared with the
+    /// driver so they keep counting against the advertised receive window.
+    delivered: Arc<AtomicUsize>,
     shutdown: Arc<AtomicBool>,
     driver: Option<thread::JoinHandle<()>>,
     peer_addr: SocketAddr,
@@ -132,10 +135,12 @@ impl Write for UtpWriter {
 
 impl UtpStream {
     /// Assemble a stream around a running driver.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         incoming: Receiver<Incoming>,
         outgoing: SyncSender<Vec<u8>>,
         commands: SyncSender<Command>,
+        delivered: Arc<AtomicUsize>,
         shutdown: Arc<AtomicBool>,
         driver: thread::JoinHandle<()>,
         peer_addr: SocketAddr,
@@ -147,6 +152,7 @@ impl UtpStream {
             commands,
             pending: Vec::new(),
             pending_offset: 0,
+            delivered,
             shutdown,
             driver: Some(driver),
             peer_addr,
@@ -208,7 +214,8 @@ impl UtpStream {
 
         let (outgoing_tx, outgoing_rx) = mpsc::sync_channel(OUTGOING_QUEUE);
         let (commands_tx, commands_rx) = mpsc::sync_channel(COMMAND_QUEUE);
-        let (incoming_tx, incoming_rx) = mpsc::sync_channel(DELIVERY_QUEUE);
+        let (incoming_tx, incoming_rx) = mpsc::channel();
+        let delivered = Arc::new(AtomicUsize::new(0));
         let driver = Driver::connected(
             socket,
             send_id,
@@ -218,6 +225,7 @@ impl UtpStream {
             outgoing_rx,
             commands_rx,
             incoming_tx,
+            Arc::clone(&delivered),
         );
         let shutdown = driver.shutdown();
         let handle = thread::spawn(move || driver.run());
@@ -226,6 +234,7 @@ impl UtpStream {
             incoming_rx,
             outgoing_tx,
             commands_tx,
+            delivered,
             shutdown,
             handle,
             peer,
@@ -310,6 +319,9 @@ impl Read for UtpStream {
                 let count = available.len().min(buffer.len());
                 buffer[..count].copy_from_slice(&available[..count]);
                 self.pending_offset += count;
+                // The driver counts these bytes against the receive window
+                // until they are consumed here.
+                self.delivered.fetch_sub(count, Ordering::Relaxed);
                 return Ok(count);
             }
             match self.receive()? {
@@ -360,6 +372,14 @@ fn punch(commands: &SyncSender<Command>, target: SocketAddr, probes: u32) -> io:
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "uTP driver did not service punch"))
 }
 
+/// Dropping the stream asks its driver to stop.
+///
+/// Already-written data is not abandoned: the driver keeps sending and
+/// retransmitting queued and unacknowledged packets until the peer has
+/// acknowledged them, and only then sends FIN. The wait is bounded by the
+/// connection's idle timeout, so an unresponsive peer cannot block `drop`
+/// forever. Because this joins the driver thread, the stream must not be
+/// dropped from a thread the driver is waiting on.
 impl Drop for UtpStream {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Relaxed);

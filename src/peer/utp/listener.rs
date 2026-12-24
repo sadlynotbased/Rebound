@@ -4,11 +4,11 @@ use super::driver::Driver;
 use super::packet::{Packet, PacketType};
 use super::stream::UtpStream;
 use super::transport::Registry;
-use super::{micros, COMMAND_QUEUE, DELIVERY_QUEUE, OUTGOING_QUEUE, POLL, RECEIVE_WINDOW};
+use super::{micros, COMMAND_QUEUE, OUTGOING_QUEUE, POLL, RECEIVE_WINDOW};
 use std::collections::HashMap;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -173,7 +173,8 @@ fn accept_syn(
 
     let (outgoing_tx, outgoing_rx) = mpsc::sync_channel(OUTGOING_QUEUE);
     let (commands_tx, commands_rx) = mpsc::sync_channel(COMMAND_QUEUE);
-    let (delivery_tx, delivery_rx) = mpsc::sync_channel(DELIVERY_QUEUE);
+    let (delivery_tx, delivery_rx) = mpsc::channel();
+    let delivered = Arc::new(AtomicUsize::new(0));
     let local_addr = socket.local_addr().unwrap_or(from);
     let driver = Driver::shared(
         Arc::clone(socket),
@@ -187,6 +188,7 @@ fn accept_syn(
         outgoing_rx,
         commands_rx,
         delivery_tx,
+        Arc::clone(&delivered),
     );
     let shutdown = driver.shutdown();
     let handle = thread::spawn(move || driver.run());
@@ -194,6 +196,7 @@ fn accept_syn(
         delivery_rx,
         outgoing_tx,
         commands_tx,
+        delivered,
         shutdown,
         handle,
         from,

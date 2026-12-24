@@ -13,6 +13,10 @@ use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
 /// A peer connection, optionally MSE-encrypted or carried over uTP.
+// The uTP stream is much larger than the other variants, but it owns a whole
+// connection state; boxing it would add indirection to every read and write
+// and change the type callers match on.
+#[allow(clippy::large_enum_variant)]
 pub enum PeerStream {
     Plain(TcpStream),
     Encrypted(Box<mse::EncryptedStream>),
