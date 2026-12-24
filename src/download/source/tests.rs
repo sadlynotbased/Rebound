@@ -1,5 +1,73 @@
 use super::*;
 use crate::torrent::FileMatch;
+use std::net::Ipv4Addr;
+
+/// A routable address with a distinct port.
+fn peer_address(port: u16) -> SocketAddr {
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
+}
+
+#[test]
+fn routes_deduplicate_and_queue_for_metadata_workers() {
+    let router = PeerRouter::new();
+    router.route(peer_address(1));
+    router.route(peer_address(1));
+    router.route(peer_address(0)); // no port: never routable
+    assert_eq!(router.discovered(), 1);
+    // The second copy was dropped, so one take gets one address.
+    assert_eq!(router.take(Duration::ZERO), Some(peer_address(1)));
+    assert_eq!(router.take(Duration::ZERO), None);
+    // Nothing is running any more, so the router is finished.
+    router.channel_closed();
+    assert!(router.finished());
+}
+
+#[test]
+fn a_worker_keeps_waiting_while_discovery_is_still_running() {
+    let router = PeerRouter::new();
+    let _guard = DiscoveryGuard::new(&router);
+    router.channel_closed();
+    // Discovery has not reported back yet: an empty take must not be read as
+    // the end of the stream.
+    assert!(!router.finished());
+    // A late discovery result still arrives.
+    router.route(peer_address(2));
+    assert_eq!(router.take(Duration::from_secs(1)), Some(peer_address(2)));
+    drop(_guard);
+    assert!(router.finished());
+}
+
+#[test]
+fn attaching_the_pool_seeds_it_with_every_discovery() {
+    let router = PeerRouter::new();
+    router.route(peer_address(3));
+    router.route(peer_address(4));
+    let pool = Arc::new(PeerPool::new(&[], Duration::from_secs(1)));
+    router.attach_pool(Arc::clone(&pool));
+    // Everything queued for metadata workers is now pending a connection.
+    let pending: Vec<SocketAddr> = pool
+        .state
+        .lock()
+        .unwrap()
+        .pending
+        .iter()
+        .map(|entry| entry.address)
+        .collect();
+    assert_eq!(pending, vec![peer_address(3), peer_address(4)]);
+    // Later discoveries bypass the queue and join the pool directly.
+    router.route(peer_address(5));
+    let pending: Vec<SocketAddr> = pool
+        .state
+        .lock()
+        .unwrap()
+        .pending
+        .iter()
+        .map(|entry| entry.address)
+        .collect();
+    assert_eq!(pending.len(), 3);
+    assert!(pending.contains(&peer_address(5)));
+    assert_eq!(router.discovered(), 3);
+}
 
 /// A match entry for one file, whole or partial.
 fn file_match(whole: bool) -> FileMatch {
