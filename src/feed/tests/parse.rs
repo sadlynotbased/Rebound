@@ -48,6 +48,30 @@ fn rejects_a_bencoded_non_torrent() {
 }
 
 #[test]
+fn leading_whitespace_is_trimmed_before_parsing() {
+    let info = Value::dict([
+        ("name", Value::text("episode.bin")),
+        ("length", Value::int(4)),
+        ("piece length", Value::int(4)),
+        ("pieces", Value::bytes(vec![0u8; 20])),
+    ]);
+    let torrent = bencode::encode_to_vec(&Value::dict([("info", info)]));
+
+    let mut body = b" \n\t".to_vec();
+    body.extend_from_slice(&torrent);
+    let entries = parse_feed_body(&body, "http://updates.example/feed").unwrap();
+    assert_eq!(entries.len(), 1);
+    // The trimmed bytes are what got parsed and kept, not the padding.
+    assert_eq!(entries[0].torrent.as_deref(), Some(torrent.as_slice()));
+
+    let xml =
+        b"\n  <rss><channel><item><title>x</title><link>a.torrent</link></item></channel></rss>";
+    let entries = parse_feed_body(xml, "http://updates.example/feed").unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].title.as_deref(), Some("x"));
+}
+
+#[test]
 fn rejects_a_body_that_is_neither_torrent_nor_xml() {
     assert!(matches!(
         parse_feed_body(b"hello", "http://updates.example/feed"),

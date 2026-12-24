@@ -30,7 +30,12 @@ pub fn originator(torrent: &TorrentFile) -> Option<Vec<u8>> {
 /// The value is the lowercase hexadecimal info hash, as the BEP specifies. An
 /// existing query string is preserved.
 pub fn with_info_hash(url: &str, info_hash: &[u8; 20]) -> String {
-    let mut url = url.to_string();
+    // A fragment is not part of the query, so the parameter goes before it.
+    let (base, fragment) = match url.find('#') {
+        Some(index) => (&url[..index], Some(&url[index..])),
+        None => (url, None),
+    };
+    let mut url = base.to_string();
     let separator = match url.find('?') {
         None => '?',
         Some(_) if url.ends_with('?') || url.ends_with('&') => '\0',
@@ -41,6 +46,9 @@ pub fn with_info_hash(url: &str, info_hash: &[u8; 20]) -> String {
     }
     url.push_str("info_hash=");
     url.push_str(&hex(info_hash));
+    if let Some(fragment) = fragment {
+        url.push_str(fragment);
+    }
     url
 }
 

@@ -6,8 +6,10 @@ use super::xml::parse_feed_xml;
 /// Parse a fetched feed body into entries.
 pub(super) fn parse_feed_body(body: &[u8], source: &str) -> Result<Vec<FeedEntry>, FeedError> {
     let body = body.strip_prefix(&[0xEF, 0xBB, 0xBF][..]).unwrap_or(body);
-    let start = trim_ascii_start(body);
-    match start.first().copied() {
+    // Dispatch on the first meaningful byte and pass the same trimmed slice
+    // to the parser: the bencode reader does not skip leading whitespace.
+    let body = trim_ascii_start(body);
+    match body.first().copied() {
         None => Ok(Vec::new()),
         Some(b'd') => parse_torrent_feed(body, source),
         Some(b'<') => {

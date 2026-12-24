@@ -40,6 +40,25 @@ fn info_hash_is_appended_as_hex() {
 }
 
 #[test]
+fn info_hash_goes_before_a_fragment() {
+    let hash = [0x01; 20];
+    assert_eq!(
+        with_info_hash("http://updates.example/feed#frag", &hash),
+        format!(
+            "http://updates.example/feed?info_hash={}#frag",
+            "01".repeat(20)
+        )
+    );
+    assert_eq!(
+        with_info_hash("http://updates.example/feed?key=1#frag", &hash),
+        format!(
+            "http://updates.example/feed?key=1&info_hash={}#frag",
+            "01".repeat(20)
+        )
+    );
+}
+
+#[test]
 fn info_hash_keeps_an_existing_query() {
     let hash = [0x01; 20];
     assert_eq!(
