@@ -1,5 +1,14 @@
 use super::*;
 
+/// A bitfield with every piece set, for torrents that store all their files.
+pub(super) fn all_pieces(len: usize) -> Bitfield {
+    let mut bitfield = Bitfield::new(len);
+    for index in 0..len {
+        bitfield.set(index);
+    }
+    bitfield
+}
+
 pub(super) struct Shared {
     pub(super) info_hash: [u8; 20],
     /// BEP 27: only tracker-provided peers are allowed, so PEX and DHT are off.
@@ -36,6 +45,11 @@ pub(super) struct Shared {
     /// files, or both.
     pub(super) wanted: Bitfield,
     pub(super) have: Mutex<Bitfield>,
+    /// Pieces whose whole byte range is stored (or is padding), so they may
+    /// be advertised and served. A piece spanning a selected and an
+    /// unselected file is in `have` but not here: its unselected bytes were
+    /// never written.
+    pub(super) servable: Bitfield,
     pub(super) availability: Mutex<Vec<u32>>,
     pub(super) queue: Mutex<VecDeque<u32>>,
     pub(super) storage: Mutex<Storage>,
@@ -126,13 +140,37 @@ impl Shared {
         entry.expected(&self.v2_layers).is_none().then_some(*entry)
     }
 
-    /// Bytes of the torrent stream we already have, from the piece bitfield.
+    /// Bytes of the torrent stream we have and can serve.
     pub(super) fn have_bytes(&self) -> u64 {
         let have = self.have.lock().unwrap();
         (0..self.num_pieces as u32)
-            .filter(|&index| have.get(index as usize))
+            .filter(|&index| have.get(index as usize) && self.servable.get(index as usize))
             .map(|index| self.piece_len(index))
             .sum()
+    }
+
+    /// Bytes of wanted pieces that are still missing (the tracker `left`).
+    pub(super) fn left(&self) -> u64 {
+        let have = self.have.lock().unwrap();
+        (0..self.num_pieces as u32)
+            .filter(|&index| self.wanted.get(index as usize) && !have.get(index as usize))
+            .map(|index| self.piece_len(index))
+            .sum()
+    }
+
+    /// Whether a piece accepted without an immediate hash is checked later.
+    pub(super) fn defers_root_check(&self) -> bool {
+        self.merkle_leaves.is_some() || self.v2_leaves.is_some()
+    }
+
+    /// Whether `index` has a hash that can be checked right now.
+    pub(super) fn has_immediate_hash(&self, index: u32) -> bool {
+        if let Some(entry) = self.v2_pieces.get(index as usize).and_then(Option::as_ref) {
+            if entry.expected(&self.v2_layers).is_some() {
+                return true;
+            }
+        }
+        self.has_piece_hashes
     }
 
     /// Whether we are a BEP 21 partial seed: no wanted piece is missing, but
@@ -211,10 +249,18 @@ impl Shared {
     /// Superseeding hides everything until the swarm holds every piece; a
     /// normal seed simply sends its bitfield.
     pub(super) fn advertised(&self) -> Bitfield {
-        match &self.super_seed {
+        let mut advertised = match &self.super_seed {
             Some(super_seed) => super_seed.lock().unwrap().advertise(),
             None => self.have.lock().unwrap().clone(),
+        };
+        // Never advertise bytes we cannot serve, such as the unselected part
+        // of a BEP 53 boundary piece.
+        for index in 0..advertised.len() {
+            if !self.servable.get(index) {
+                advertised.clear(index);
+            }
         }
+        advertised
     }
 
     /// Start tracking a connection for superseeding.
@@ -314,6 +360,17 @@ impl Shared {
                     }
                 }
             }
+            // Remember the SHA-1 of the kept copy: later BEP 30 uploads can
+            // prove it, and the final root check has every completed leaf.
+            // This happens under the `have` lock, before `remaining` drops, so
+            // a verifier that sees the download finished also sees the leaf.
+            // Only a piece that actually completed reaches this point, so an
+            // endgame duplicate can never replace it.
+            if let Some(recorded) = &self.merkle_leaves {
+                if let Some(slot) = recorded.lock().unwrap().get_mut(piece as usize) {
+                    *slot = Some(sha1::sha1(data));
+                }
+            }
             if self.wanted.get(piece as usize) {
                 // Saturating: a piece that was never counted must not wrap.
                 let _ =
@@ -321,15 +378,6 @@ impl Shared {
                         .try_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
                             remaining.checked_sub(1)
                         });
-            }
-        }
-        // Remember the SHA-1 of the kept copy: later BEP 30 uploads can prove
-        // it, and the final root check has every completed leaf. Only a piece
-        // that actually completed reaches this point, so an endgame duplicate
-        // can never replace it.
-        if let Some(recorded) = &self.merkle_leaves {
-            if let Some(slot) = recorded.lock().unwrap().get_mut(piece as usize) {
-                *slot = Some(sha1::sha1(data));
             }
         }
         self.downloaded

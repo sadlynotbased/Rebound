@@ -24,6 +24,136 @@ fn torrent_info(piece_length: u64, pieces: usize, files: &[(u64, bool)]) -> Torr
     }
 }
 
+/// A shared download state for `info` with `selection`, storing `data`.
+fn shared_with_selection(
+    info: &TorrentInfo,
+    selection: &metadata::FileSelection,
+    data: &[u8],
+    have_flags: &[bool],
+) -> (Arc<Shared>, PathBuf) {
+    let directory = std::env::temp_dir().join(format!(
+        "rebound-selection-shared-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&directory).unwrap();
+    let mut storage = Storage::create_with_selection(&directory, info, Some(selection)).unwrap();
+    storage.write_at(0, data).unwrap();
+
+    let num_pieces = info.piece_count();
+    let mut have = Bitfield::new(num_pieces);
+    for (index, flag) in have_flags.iter().enumerate() {
+        if *flag {
+            have.set(index);
+        }
+    }
+    let wanted = wanted_pieces_for(info, Some(selection));
+    let remaining = remaining_wanted(&have, &wanted);
+    let now = Instant::now();
+    let shared = Arc::new(Shared {
+        info_hash: [0x42; 20],
+        private: false,
+        info_hash_v2: None,
+        v2_only: false,
+        v2_pieces: Vec::new(),
+        v2_layers: BTreeMap::new(),
+        v2_leaves: None,
+        pieces: info.pieces.clone(),
+        has_piece_hashes: info.has_piece_hashes(),
+        merkle_root: None,
+        merkle_leaves: None,
+        piece_length: info.piece_length,
+        total_length: info.total_length,
+        num_pieces,
+        wanted,
+        have: Mutex::new(have),
+        servable: servable_pieces(info, Some(selection)),
+        availability: Mutex::new(vec![0; num_pieces]),
+        queue: Mutex::new(VecDeque::new()),
+        storage: Mutex::new(storage),
+        downloaded: AtomicU64::new(0),
+        initial_downloaded: 0,
+        started: now,
+        speed: Mutex::new(SpeedMeter::new(now, 0)),
+        remaining: AtomicUsize::new(remaining),
+        finished: AtomicBool::new(false),
+        last_report: Mutex::new(now),
+        last_progress: Mutex::new(now),
+        super_seed: None,
+    });
+    (shared, directory)
+}
+
+#[test]
+fn boundary_pieces_of_a_selection_are_not_advertised_or_counted() {
+    // Two files: the second piece spans the end of a.bin and all of b.bin.
+    let info = torrent_info(16, 2, &[(20, false), (12, false)]);
+    let selection = metadata::FileSelection::from_indices(&info, &[0]).unwrap();
+    let data = vec![0xab; info.total_length as usize];
+    let (shared, directory) = shared_with_selection(&info, &selection, &data, &[true, true]);
+
+    // Piece 1 contains unselected bytes, so it is downloaded but not served.
+    assert_eq!(shared.servable, bits(&[true, false]));
+    assert_eq!(shared.advertised(), bits(&[true, false]));
+    assert_eq!(shared.have_bytes(), 16);
+    // Both pieces are still wanted (the boundary piece must be verified).
+    assert!(shared.wanted.get(1));
+    // Nothing is left to download once both are present.
+    assert_eq!(shared.left(), 0);
+
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn left_counts_only_missing_wanted_pieces() {
+    let info = torrent_info(16, 2, &[(20, false), (12, false)]);
+    let selection = metadata::FileSelection::from_indices(&info, &[0]).unwrap();
+    let data = vec![0u8; info.total_length as usize];
+    let (shared, directory) = shared_with_selection(&info, &selection, &data, &[true, false]);
+    // Piece 1 is still missing.
+    assert_eq!(shared.left(), 16);
+    shared.have.lock().unwrap().set(1);
+    assert_eq!(shared.left(), 0);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn boundary_pieces_are_not_served() {
+    let info = torrent_info(16, 2, &[(20, false), (12, false)]);
+    let selection = metadata::FileSelection::from_indices(&info, &[0]).unwrap();
+    let data = vec![0xab; info.total_length as usize];
+    let (shared, directory) = shared_with_selection(&info, &selection, &data, &[true, true]);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        let mut stream = PeerStream::Plain(socket);
+        // The fully stored piece is served...
+        assert!(serve_request(&mut stream, &shared, 0, 0, 16).unwrap());
+        // ...but the boundary piece is refused even though it is in `have`.
+        assert!(!serve_request(&mut stream, &shared, 1, 0, 16).unwrap());
+    });
+    let mut socket = std::net::TcpStream::connect(address).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    match wire::read_message(&mut socket).unwrap() {
+        Some(wire::Message::Piece { index, data, .. }) => {
+            assert_eq!(index, 0);
+            assert_eq!(data, vec![0xab; 16]);
+        }
+        other => panic!("expected the stored piece, got {other:?}"),
+    }
+    // The refused request writes nothing; the session then closes.
+    assert!(wire::read_message(&mut socket).unwrap().is_none());
+    server.join().unwrap();
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
 #[test]
 fn wanted_pieces_skip_padding_only_pieces() {
     // Three 16-byte pieces: real file | padding | real file.

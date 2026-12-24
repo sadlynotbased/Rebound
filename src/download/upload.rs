@@ -14,7 +14,7 @@ pub(super) fn serve_request(
     if begin as u64 + length as u64 > shared.piece_len(index) {
         return Ok(false);
     }
-    if !shared.have.lock().unwrap().get(index as usize) {
+    if !shared.have.lock().unwrap().get(index as usize) || !shared.servable.get(index as usize) {
         return Ok(false);
     }
     let mut buffer = vec![0u8; length as usize];

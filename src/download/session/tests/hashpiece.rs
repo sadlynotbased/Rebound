@@ -82,6 +82,7 @@ fn fixture(
         num_pieces: pieces,
         wanted,
         have: Mutex::new(have),
+        servable: all_pieces(pieces),
         availability: Mutex::new(vec![0; pieces]),
         queue: Mutex::new(VecDeque::new()),
         storage: Mutex::new(storage),
