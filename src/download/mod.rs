@@ -73,3 +73,9 @@ pub use source::{run, run_torrent};
 
 #[cfg(test)]
 mod tests;
+
+/// Whether `REB_DEBUG` is set: endgame and stall diagnostics stay silent
+/// unless the user asks for them.
+pub(super) fn debug_enabled() -> bool {
+    std::env::var_os("REB_DEBUG").is_some()
+}

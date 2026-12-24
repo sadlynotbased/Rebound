@@ -15,24 +15,19 @@ pub(super) fn send_holepunch(
     )
 }
 
-/// How often a holepunch-capable connection checks its outbound queue.
-///
-/// Once a peer advertises `ut_holepunch`, reads use this timeout so a message
-/// queued by another connection's rendezvous is written within this bound
-/// instead of waiting for the next inbound message.
-pub(super) const HOLEPUNCH_POLL: Duration = Duration::from_millis(200);
-
 /// How many holepunch messages one connection keeps pending.
 ///
 /// The registered channel is a plain `Sender` (the pool API is shared with
 /// other code), so the bound is applied by the session when it drains the
 /// channel: messages beyond this depth are dropped instead of growing memory
-/// without limit. The queue is drained every [`HOLEPUNCH_POLL`].
+/// without limit. The queue is drained on every session loop iteration, and
+/// prompt reads keep that loop turning at least every 200 ms (see
+/// `session::IDLE_POLL`).
 pub(super) const HOLEPUNCH_QUEUE_DEPTH: usize = 64;
 
 /// Timeout used for the rest of a message once its first bytes arrived.
 ///
-/// The short [`HOLEPUNCH_POLL`] timeout only applies before a message starts:
+/// The session's short idle poll only applies before a message starts:
 /// timing out in the middle of a frame would desynchronise the stream, so any
 /// progress switches back to this normal timeout.
 pub(super) const PEER_READ_TIMEOUT: Duration = Duration::from_secs(60);

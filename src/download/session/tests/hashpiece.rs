@@ -96,6 +96,7 @@ fn fixture(
         finished: AtomicBool::new(false),
         last_report: Mutex::new(now),
         last_progress: Mutex::new(now),
+        claimed: Mutex::new(BTreeMap::new()),
         super_seed: None,
     });
     Fixture {

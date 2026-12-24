@@ -82,6 +82,7 @@ fn shared_with_selection(
         finished: AtomicBool::new(false),
         last_report: Mutex::new(now),
         last_progress: Mutex::new(now),
+        claimed: Mutex::new(BTreeMap::new()),
         super_seed: None,
     });
     (shared, directory)
@@ -247,15 +248,17 @@ fn allowed_fast_restricts_choice_while_choking() {
 }
 
 #[test]
-fn allowed_fast_is_found_beyond_the_normal_window() {
-    let pieces = CLAIM_WINDOW as u32 + 4;
+fn allowed_fast_is_found_anywhere_in_the_queue() {
+    // A queue deeper than the old claim window: an allowed-fast piece at the
+    // back must still be found.
+    let pieces = 68u32;
     let have = Bitfield::new(pieces as usize);
     let availability = vec![0u32; pieces as usize];
     let queue: VecDeque<u32> = (0..pieces).collect();
     let last = pieces - 1;
     let allowed: BTreeSet<u32> = [last].into_iter().collect();
 
-    // The normal scan only looks at the window, so it picks the front.
+    // Unchoked: the rarest piece overall wins (ties keep the front).
     assert_eq!(
         choose_piece(&queue, &have, &availability, None, None, None),
         Some(0)

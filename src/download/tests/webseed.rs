@@ -365,6 +365,7 @@ fn shared_for(info: &TorrentInfo, storage: Storage) -> Arc<Shared> {
         finished: AtomicBool::new(remaining == 0),
         last_report: Mutex::new(now),
         last_progress: Mutex::new(now),
+        claimed: Mutex::new(BTreeMap::new()),
         super_seed: None,
     })
 }

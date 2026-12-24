@@ -3,6 +3,26 @@ use super::*;
 /// Blocks per peer kept in flight. At 16 KiB per block this is ~2 MiB.
 pub(super) const PEER_WINDOW: u32 = 128;
 
+/// How long a job may go without a block before it is reclaimed.
+///
+/// A stalled connection otherwise holds its pieces to the end: the blocks are
+/// never re-requested from another peer, so the tail of the download crawls
+/// at the stalled peer's pace. The job is cancelled (the base protocol
+/// `cancel`, BEP 3), the piece returns to the queue and the peer skips it for
+/// a while so it does not immediately re-claim it.
+pub(super) const STALE_JOB: Duration = Duration::from_secs(30);
+
+/// How long a reclaimed piece is skipped by the peer that stalled on it.
+const STALE_SKIP: Duration = Duration::from_secs(60);
+
+/// How long an idle connection waits before re-evaluating its claims.
+///
+/// Prompt reads let the session notice requeued pieces and stale claims
+/// ([`STALE_PIECE`](claim::STALE_PIECE)) within this bound instead of waiting
+/// for the peer's next message; once a frame starts arriving it always gets
+/// the full timeout, so the stream never desynchronises.
+const IDLE_POLL: Duration = Duration::from_millis(200);
+
 /// One piece being downloaded from a peer.
 pub(super) struct PieceJob {
     pub(super) index: u32,
@@ -11,6 +31,9 @@ pub(super) struct PieceJob {
     pub(super) received_count: u32,
     pub(super) block_count: u32,
     pub(super) requested: u32,
+    /// Last time a block for this piece arrived; jobs that stall longer than
+    /// [`STALE_JOB`] are cancelled and requeued for other peers.
+    pub(super) progress: Instant,
     /// BEP 30 Merkle path carried by the first `hashpiece` subpiece, checked
     /// against the torrent root before the piece is written.
     pub(super) merkle_path: Option<Vec<(usize, [u8; 20])>>,
@@ -26,6 +49,7 @@ impl PieceJob {
             received_count: 0,
             block_count,
             requested: 0,
+            progress: Instant::now(),
             merkle_path: None,
         }
     }
@@ -66,6 +90,59 @@ pub(super) fn request_block(
             length,
         },
     )
+}
+
+/// Cancel every block of `job` the peer has not sent yet (BEP 3).
+fn cancel_job(stream: &mut PeerStream, job: &PieceJob) -> io::Result<()> {
+    for block in 0..job.requested {
+        if !job.received[block as usize] {
+            wire::write_message(
+                stream,
+                &wire::Message::Cancel {
+                    index: job.index,
+                    begin: block * wire::BLOCK_SIZE,
+                    length: job.block_length(block),
+                },
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Cancel and requeue jobs whose blocks stopped arriving.
+///
+/// `skip` records the dropped pieces so the caller does not immediately
+/// re-claim them from the same stalled peer, and `in_flight` is corrected for
+/// the outstanding blocks. Cancel is a base protocol message (BEP 3), so it
+/// is safe for peers without the fast extension.
+pub(super) fn drop_stale_jobs(
+    stream: &mut PeerStream,
+    shared: &Shared,
+    remote: SocketAddr,
+    jobs: &mut Vec<PieceJob>,
+    in_flight: &mut u32,
+    skip: &mut BTreeMap<u32, Instant>,
+    max_stall: Duration,
+) -> io::Result<()> {
+    let now = Instant::now();
+    let mut position = 0;
+    while position < jobs.len() {
+        if now.duration_since(jobs[position].progress) < max_stall {
+            position += 1;
+            continue;
+        }
+        let job = jobs.swap_remove(position);
+        cancel_job(stream, &job)?;
+        // Saturating: unsolicited blocks may have pushed `received_count`
+        // past `requested` (see `rejected_in_flight`).
+        *in_flight = in_flight.saturating_sub(job.rejected_in_flight());
+        skip.insert(job.index, now);
+        shared.requeue(job.index);
+        if debug_enabled() {
+            eprintln!("  reb debug: reclaimed piece {} from {remote}", job.index);
+        }
+    }
+    Ok(())
 }
 
 mod hashpiece;
@@ -152,8 +229,10 @@ pub(super) fn run_peer(
 
     let mut jobs: Vec<PieceJob> = Vec::new();
     let mut in_flight: u32 = 0;
-    let mut rotations = 0usize;
     let mut duplicates = 0usize;
+    // Pieces this peer stalled on recently; they are skipped for a while so
+    // the reclaimed pieces are claimed by other peers first.
+    let mut stale: BTreeMap<u32, Instant> = BTreeMap::new();
     let mut peer_choking = true;
     let mut am_choking = true;
     // The peer told us it will not download anything (BEP 21).
@@ -263,6 +342,19 @@ pub(super) fn run_peer(
             // Send parked hash requests now that earlier ones were answered.
             flush_hash_requests(stream, &mut hash_pending, &mut hash_waiting)?;
 
+            // Reclaim pieces this peer stopped delivering, so the tail does
+            // not crawl at a stalled peer's pace while its blocks are never
+            // re-requested elsewhere.
+            drop_stale_jobs(
+                stream,
+                shared,
+                remote,
+                &mut jobs,
+                &mut in_flight,
+                &mut stale,
+                STALE_JOB,
+            )?;
+
             if !peer_choking || !allowed_fast.is_empty() {
                 // While choked we may still request the peer's allowed-fast
                 // pieces; once unchoked every piece it has is available.
@@ -271,6 +363,12 @@ pub(super) fn run_peer(
                 } else {
                     None
                 };
+                // Skip pieces this peer refused (BEP 52) or stalled on.
+                let mut skip = hash_rejected.clone();
+                let now = Instant::now();
+                stale.retain(|_, at| now.duration_since(*at) < STALE_SKIP);
+                skip.extend(stale.keys().copied());
+                let skip = (!skip.is_empty()).then_some(skip);
                 // Fill the request window across as many pieces as needed.
                 while in_flight < PEER_WINDOW {
                     let mut requested = false;
@@ -289,10 +387,8 @@ pub(super) fn run_peer(
                     if requested {
                         continue;
                     }
-                    let skip = (!hash_rejected.is_empty()).then_some(&hash_rejected);
-                    match claim_piece(shared, peer_has.as_ref(), allowed, skip) {
+                    match claim_piece(shared, peer_has.as_ref(), allowed, skip.as_ref()) {
                         Claim::Piece(piece) => {
-                            rotations = 0;
                             if jobs.iter().any(|job| job.index == piece) {
                                 // Endgame duplicate already in flight here.
                                 duplicates += 1;
@@ -304,25 +400,16 @@ pub(super) fn run_peer(
                             duplicates = 0;
                             jobs.push(PieceJob::new(piece, shared.piece_len(piece) as usize));
                         }
-                        Claim::Rotated => {
-                            rotations += 1;
-                            // A restricted scan already covered the queue, so
-                            // there is nothing left to try while choked.
-                            if rotations >= 256 || peer_choking {
-                                break;
-                            }
-                        }
                         Claim::Done => break,
                     }
                 }
             }
 
-            // Once the peer can receive holepunch messages, poll with a short
-            // timeout so a Connect queued by another connection's rendezvous is
-            // written promptly instead of waiting for the next inbound message.
-            // The queue is drained at the top of every iteration.
-            let incoming = if peer_holepunch_id.is_some() && can_interrupt_reads(stream) {
-                match read_message_prompt(stream, HOLEPUNCH_POLL)? {
+            // Read with a short idle timeout so claims and choke state are
+            // re-evaluated promptly (and holepunch queues are drained), while
+            // a frame that started arriving still gets the full timeout.
+            let incoming = if can_interrupt_reads(stream) {
+                match read_message_prompt(stream, IDLE_POLL)? {
                     PromptRead::Idle => continue,
                     PromptRead::Closed => None,
                     PromptRead::Message(message) => Some(message),
@@ -367,6 +454,15 @@ pub(super) fn run_peer(
                     let Some(position) = jobs.iter().position(|job| job.index == index) else {
                         continue;
                     };
+                    // The piece was completed by another peer (an endgame
+                    // duplicate): stop pulling the rest of a copy that would
+                    // never be kept.
+                    if shared.have.lock().unwrap().get(index as usize) {
+                        let job = jobs.remove(position);
+                        cancel_job(stream, &job)?;
+                        in_flight = in_flight.saturating_sub(job.rejected_in_flight());
+                        continue;
+                    }
                     if begin % wire::BLOCK_SIZE != 0 {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -395,6 +491,10 @@ pub(super) fn run_peer(
                     job.buffer[offset..offset + data.len()].copy_from_slice(&data);
                     job.received[block as usize] = true;
                     job.received_count += 1;
+                    job.progress = Instant::now();
+                    // Keep the global claim tracker current so an idle peer
+                    // can tell this piece is still moving (endgame recovery).
+                    shared.note_block(index);
                     choke.record_download(connection, data.len() as u64);
                     in_flight = in_flight.saturating_sub(1);
                     if job.requested < job.block_count {
@@ -476,6 +576,13 @@ pub(super) fn run_peer(
                 }
                 Some(wire::Message::Choke) => {
                     peer_choking = true;
+                    // BEP 3: cancel the blocks we no longer expect, so a
+                    // re-choking peer stops sending them. The cancels are
+                    // written before the jobs are drained, so a failed write
+                    // still leaves every piece to the cleanup below.
+                    for job in jobs.iter_mut() {
+                        cancel_job(stream, job)?;
+                    }
                     for job in jobs.drain(..) {
                         shared.requeue(job.index);
                     }

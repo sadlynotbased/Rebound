@@ -52,6 +52,13 @@ pub(super) struct Shared {
     pub(super) servable: Bitfield,
     pub(super) availability: Mutex<Vec<u32>>,
     pub(super) queue: Mutex<VecDeque<u32>>,
+    /// Pieces a connection claimed, keyed by the last time a block for the
+    /// piece arrived. Endgame recovery (`claim.rs`) duplicates a claimed
+    /// piece nobody has heard from in a while, so a stalled connection cannot
+    /// hold the tail of the download hostage. Entries are only inserted or
+    /// refreshed and removed when the piece completes, so a connection that
+    /// dies can never leak a claim and stall the download.
+    pub(super) claimed: Mutex<BTreeMap<u32, Instant>>,
     pub(super) storage: Mutex<Storage>,
     pub(super) downloaded: AtomicU64,
     pub(super) initial_downloaded: u64,
@@ -326,6 +333,30 @@ impl Shared {
         }
     }
 
+    /// Remember a block arrived for a claimed piece (stale-claim tracking).
+    ///
+    /// A completed piece is skipped so a late endgame duplicate cannot
+    /// resurrect an entry that [`complete_piece`](Self::complete_piece) removed.
+    pub(super) fn note_block(&self, index: u32) {
+        if (index as usize) < self.num_pieces && !self.have.lock().unwrap().get(index as usize) {
+            self.claimed.lock().unwrap().insert(index, Instant::now());
+        }
+    }
+
+    /// Refresh a piece's claim time, called when the piece is claimed.
+    pub(super) fn note_claim(&self, index: u32) {
+        self.claimed.lock().unwrap().insert(index, Instant::now());
+    }
+
+    /// Claimed pieces with the last time a block arrived, stalest first.
+    pub(super) fn stale_claims(&self) -> Vec<(u32, Instant)> {
+        let claimed = self.claimed.lock().unwrap();
+        let mut entries: Vec<(u32, Instant)> =
+            claimed.iter().map(|(&piece, &at)| (piece, at)).collect();
+        entries.sort_by_key(|&(_, at)| at);
+        entries
+    }
+
     pub(super) fn requeue(&self, piece: u32) {
         if !self.have.lock().unwrap().get(piece as usize) {
             self.queue.lock().unwrap().push_back(piece);
@@ -341,6 +372,10 @@ impl Shared {
         {
             let mut have = self.have.lock().unwrap();
             if have.get(piece as usize) {
+                // A duplicate finished after the piece was already kept; drop
+                // the claim either way so no stale entry lingers.
+                drop(have);
+                self.claimed.lock().unwrap().remove(&piece);
                 return Ok(());
             }
             self.storage
@@ -379,6 +414,8 @@ impl Shared {
                             remaining.checked_sub(1)
                         });
             }
+            // The piece is ours: its claim entry must not look stale.
+            self.claimed.lock().unwrap().remove(&piece);
         }
         self.downloaded
             .fetch_add(data.len() as u64, Ordering::Relaxed);

@@ -75,9 +75,11 @@ reb pull 'magnet:?xt=urn:btih:dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c&tr=udp://
 Downloads run one thread per peer, supervised by a dynamic peer pool that
 retries failed peers with backoff and refreshes its sources (trackers, DHT,
 PEX, LAN discovery) when starved. Each worker keeps many pieces in flight,
-claims the rarest piece available in a window, verifies piece hashes, writes at
-the piece's offset and serves upload requests on the same connection. Metadata
-is fetched from many peers in parallel and the first success wins.
+claims the rarest piece it can serve, reclaims pieces whose blocks stop
+arriving and duplicates stalled claims near the end of the download, verifies
+piece hashes, writes at the piece's offset and serves upload requests on the
+same connection. Metadata is fetched from many peers in parallel and the first
+success wins.
 
 ## BEP coverage
 

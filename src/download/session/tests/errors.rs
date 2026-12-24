@@ -81,6 +81,7 @@ fn shared_with_short_storage() -> (Arc<Shared>, PathBuf, Vec<u8>) {
         finished: AtomicBool::new(false),
         last_report: Mutex::new(now),
         last_progress: Mutex::new(now),
+        claimed: Mutex::new(BTreeMap::new()),
         super_seed: None,
     });
     (shared, directory, data)

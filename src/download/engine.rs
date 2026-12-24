@@ -267,6 +267,7 @@ pub(super) fn download_pieces(
         finished: AtomicBool::new(remaining == 0),
         last_report: Mutex::new(Instant::now()),
         last_progress: Mutex::new(Instant::now()),
+        claimed: Mutex::new(BTreeMap::new()),
         super_seed,
     });
 

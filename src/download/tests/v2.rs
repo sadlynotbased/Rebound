@@ -348,6 +348,7 @@ fn v2_fixture_with(
         finished: AtomicBool::new(remaining == 0),
         last_report: Mutex::new(now),
         last_progress: Mutex::new(now),
+        claimed: Mutex::new(BTreeMap::new()),
         super_seed: None,
     });
     V2Fixture {
@@ -1205,6 +1206,7 @@ impl ServingFixture {
             finished: AtomicBool::new(false),
             last_report: Mutex::new(now),
             last_progress: Mutex::new(now),
+            claimed: Mutex::new(BTreeMap::new()),
             super_seed: None,
         });
         Self {
@@ -1459,6 +1461,7 @@ fn leaf_hashes_use_each_positions_own_file_offset() {
         finished: AtomicBool::new(false),
         last_report: Mutex::new(now),
         last_progress: Mutex::new(now),
+        claimed: Mutex::new(BTreeMap::new()),
         super_seed: None,
     });
 

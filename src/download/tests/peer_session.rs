@@ -60,6 +60,7 @@ fn uploads_pieces_to_interested_peers() {
         finished: AtomicBool::new(true),
         last_report: Mutex::new(now),
         last_progress: Mutex::new(now),
+        claimed: Mutex::new(BTreeMap::new()),
         super_seed: None,
     });
     let pool = Arc::new(PeerPool::new(&[], Duration::from_millis(10)));

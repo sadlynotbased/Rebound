@@ -192,7 +192,7 @@ where
         }
         let piece = match claim_piece(&shared, None, None, None) {
             Claim::Piece(piece) => piece,
-            Claim::Rotated | Claim::Done => break,
+            Claim::Done => break,
         };
         if shared.have.lock().unwrap().get(piece as usize) {
             continue;

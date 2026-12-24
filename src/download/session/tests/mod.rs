@@ -6,6 +6,7 @@ mod errors;
 mod hashpiece;
 mod holepunch;
 mod merkle;
+mod stall;
 mod tracker;
 
 /// Same, for a torrent with a specific info hash so tests that touch the
@@ -71,6 +72,7 @@ fn idle_shared_for(info_hash: [u8; 20]) -> (Arc<Shared>, PathBuf) {
         finished: AtomicBool::new(true),
         last_report: Mutex::new(now),
         last_progress: Mutex::new(now),
+        claimed: Mutex::new(BTreeMap::new()),
         super_seed: None,
     });
     (shared, directory)

@@ -63,6 +63,7 @@ fn merkle_shared() -> (Arc<Shared>, PathBuf, Vec<Vec<u8>>) {
         finished: AtomicBool::new(false),
         last_report: Mutex::new(now),
         last_progress: Mutex::new(now),
+        claimed: Mutex::new(BTreeMap::new()),
         super_seed: None,
     });
     (shared, directory, data)
@@ -337,6 +338,7 @@ fn serving_shared(label: &str, piece_count: usize, with_layers: bool) -> Serving
         finished: AtomicBool::new(false),
         last_report: Mutex::new(now),
         last_progress: Mutex::new(now),
+        claimed: Mutex::new(BTreeMap::new()),
         super_seed: None,
     });
     (shared, directory, data, hashes)
