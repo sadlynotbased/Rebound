@@ -259,6 +259,8 @@ pub(super) fn run_peer(
     let mut hash_pending: VecDeque<HashPending> = VecDeque::new();
     let mut hash_waiting: VecDeque<HashPending> = VecDeque::new();
     let mut hash_rejected: BTreeSet<u32> = BTreeSet::new();
+    // Cumulative piece bytes, for the REB_DEBUG per-peer diagnostics.
+    let mut conn_bytes = 0u64;
 
     let result = (|| -> io::Result<()> {
         loop {
@@ -405,6 +407,10 @@ pub(super) fn run_peer(
                 }
             }
 
+            // Publish this connection's counters so the diagnostics reporter
+            // can show per-peer rates (a no-op without REB_DEBUG).
+            note_activity(connection, in_flight, jobs.len(), conn_bytes);
+
             // Read with a short idle timeout so claims and choke state are
             // re-evaluated promptly (and holepunch queues are drained), while
             // a frame that started arriving still gets the full timeout.
@@ -496,6 +502,7 @@ pub(super) fn run_peer(
                     // can tell this piece is still moving (endgame recovery).
                     shared.note_block(index);
                     choke.record_download(connection, data.len() as u64);
+                    conn_bytes += data.len() as u64;
                     in_flight = in_flight.saturating_sub(1);
                     if job.requested < job.block_count {
                         let next = job.requested;

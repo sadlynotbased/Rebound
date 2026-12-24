@@ -13,6 +13,13 @@ pub(super) fn run_workers(
     duplicates: Arc<DuplicateGuard>,
 ) {
     let mut last_refresh = Instant::now() - options.refresh_interval;
+    // REB_DEBUG only: watch what limits throughput while the download runs.
+    // The handle is dropped on purpose: the reporter exits when the download
+    // finishes, and a slow exit must not hold up the summary.
+    drop(thread::spawn({
+        let shared = Arc::clone(&shared);
+        move || run_reporter(shared)
+    }));
     loop {
         if shared.finished.load(Ordering::Relaxed) {
             break;
