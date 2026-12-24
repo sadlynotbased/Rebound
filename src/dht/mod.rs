@@ -69,7 +69,7 @@ pub use feeds::{
 };
 pub use helpers::node_id_for;
 pub use items::{get_immutable, get_mutable, put_mutable, store_immutable};
-pub use lookup::{find_peers, sample_infohashes};
+pub use lookup::{find_peers, find_peers_streaming, sample_infohashes};
 pub use topics::{
     fetch_topic, fetch_topic_since, next_topic_seq, publish, subscribe, topic_target, TopicEntry,
     TopicSubscription,

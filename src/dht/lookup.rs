@@ -12,6 +12,22 @@ use super::types::*;
 
 /// Find peers for an info hash, then announce ourselves if a port is set.
 pub fn find_peers(info_hash: &[u8; 20], config: &Config) -> Result<Lookup, DhtError> {
+    find_peers_streaming(info_hash, config, &mut |_| {})
+}
+
+/// Like [`find_peers`], but hands every newly discovered peer to `report` as
+/// soon as a response carries it, instead of only at the end of the lookup.
+///
+/// Callers that connect to peers while the lookup is still running (metadata
+/// fetching, a download pool) pass a callback that forwards the addresses;
+/// the final [`Lookup`] still holds the deduplicated full list. Batches may
+/// repeat addresses across rounds: `report` is called with raw findings and
+/// deduplication stays with the caller.
+pub fn find_peers_streaming(
+    info_hash: &[u8; 20],
+    config: &Config,
+    report: &mut dyn FnMut(&[SocketAddr]),
+) -> Result<Lookup, DhtError> {
     let mut session = Session::open_for(config)?;
     let bootstrap = resolve(&config.bootstrap, session.has_ipv6());
     if bootstrap.is_empty() {
@@ -20,42 +36,71 @@ pub fn find_peers(info_hash: &[u8; 20], config: &Config) -> Result<Lookup, DhtEr
 
     let mut queried: HashSet<SocketAddr> = HashSet::new();
     let mut pending: HashMap<u32, SocketAddr> = HashMap::new();
+    let mut reported = 0usize;
+    // The query budget and overall deadline match the round-based lookup this
+    // replaces (MAX_ROUNDS rounds of ALPHA queries, one timeout each).
+    let max_queries = MAX_ROUNDS * ALPHA;
+    let deadline = Instant::now() + config.timeout * MAX_ROUNDS as u32;
+    // Queries are paced so a lookup does not blast the network: the DHT
+    // answers best to clients that ask steadily instead of in bursts.
+    let pace = Duration::from_millis(100);
+    let mut last_fire = Instant::now()
+        .checked_sub(pace)
+        .unwrap_or_else(Instant::now);
 
-    for _ in 0..MAX_ROUNDS {
-        // Bootstrap addresses first (their ids are not known yet), then the
-        // known nodes closest to the target.
-        let candidates = lookup_candidates(&session, &bootstrap, &queried, info_hash);
-        if candidates.is_empty() {
-            break;
-        }
-
-        for address in candidates {
-            queried.insert(address);
-            let transaction = session.next_transaction();
-            let id = session.id_for(address).to_vec();
-            let Some(socket) = session.socket_for(address) else {
-                continue;
-            };
-            let mut args = vec![
-                ("id", Value::bytes(id)),
-                ("info_hash", Value::bytes(info_hash.to_vec())),
-            ];
-            if config.scrape {
-                args.push(("scrape", Value::int(1)));
-            }
-            send_query(socket, address, transaction, "get_peers", args)?;
-            pending.insert(transaction, address);
-        }
-
-        let deadline = Instant::now() + config.timeout;
-        while !pending.is_empty() && Instant::now() < deadline {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            session.receive(&mut pending, remaining)?;
-        }
-        pending.clear();
+    while Instant::now() < deadline {
         if session.found_peers.len() >= ENOUGH_PEERS {
             break;
         }
+        let can_fire = queried.len() < max_queries && last_fire.elapsed() >= pace;
+        let candidates = if can_fire {
+            // Bootstrap addresses first (their ids are not known yet), then
+            // the known nodes closest to the target.
+            lookup_candidates(&session, &bootstrap, &queried, info_hash)
+        } else {
+            Vec::new()
+        };
+        if !candidates.is_empty() {
+            last_fire = Instant::now();
+            for address in candidates {
+                queried.insert(address);
+                let transaction = session.next_transaction();
+                let id = session.id_for(address).to_vec();
+                let Some(socket) = session.socket_for(address) else {
+                    continue;
+                };
+                let mut args = vec![
+                    ("id", Value::bytes(id)),
+                    ("info_hash", Value::bytes(info_hash.to_vec())),
+                ];
+                if config.scrape {
+                    args.push(("scrape", Value::int(1)));
+                }
+                send_query(socket, address, transaction, "get_peers", args)?;
+                pending.insert(transaction, address);
+            }
+        } else if pending.is_empty() && (queried.len() >= max_queries || can_fire) {
+            // Nothing in flight and, at this pace, nothing left to ask: the
+            // lookup is as wide as this swarm's corner of the DHT gets.
+            break;
+        }
+
+        // Wait one slice for the next response, then fire the candidates it
+        // brought. Queries pipeline after responses instead of waiting out a
+        // whole round whenever one node is a straggler, and pending queries
+        // stay alive until they are answered, so a slow node's peer list is
+        // not thrown away.
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        session.receive(&mut pending, remaining.min(config.timeout))?;
+        // Stream peers as they arrive: a caller that connects immediately
+        // does not wait for the lookup to end.
+        if session.found_peers.len() > reported {
+            report(&session.found_peers[reported..]);
+            reported = session.found_peers.len();
+        }
+    }
+    if session.found_peers.len() > reported {
+        report(&session.found_peers[reported..]);
     }
 
     let peers = dedup(std::mem::take(&mut session.found_peers));
