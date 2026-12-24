@@ -46,6 +46,18 @@ fn super_seed_tracks_peers_separately() {
 }
 
 #[test]
+fn super_seed_never_reveals_a_piece_it_does_not_have() {
+    // Piece 1 is not available, but the one available piece has been seen,
+    // so superseeding is complete and the normal reveal path runs.
+    let mut seed = SuperSeed::new(bits(&[true, false]));
+    seed.register(1);
+    seed.note_have(1, 0);
+    assert!(seed.is_complete());
+    // The peer lacks piece 1, but we cannot announce it.
+    assert_eq!(seed.reveal(1), None);
+}
+
+#[test]
 fn super_seed_completes_when_every_piece_is_seen() {
     let mut seed = SuperSeed::new(bits(&[true, false, true]));
     seed.register(1);

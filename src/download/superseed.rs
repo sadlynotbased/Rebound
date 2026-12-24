@@ -157,8 +157,14 @@ impl SuperSeed {
         };
         let choice = if complete {
             // Nothing is hidden any more; pass out what the peer still lacks.
-            (0..self.available.len())
-                .find(|&index| !entry.have.get(index) && !entry.revealed.contains(&(index as u32)))
+            // Only pieces we actually hold may be announced: a completion
+            // check that ignores `available` would send Have for missing
+            // pieces and stall the peer.
+            (0..self.available.len()).find(|&index| {
+                self.available.get(index)
+                    && !entry.have.get(index)
+                    && !entry.revealed.contains(&(index as u32))
+            })
         } else {
             // Prefer a piece nobody has been given yet, then fall back to any
             // piece this peer lacks and was not already told about.
