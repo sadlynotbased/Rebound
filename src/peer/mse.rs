@@ -19,12 +19,17 @@ const RC4_DISCARD: usize = 1024;
 const LIMBS: usize = 24;
 type Limbs = [u32; LIMBS];
 
-/// The 768-bit MODP group prime (RFC 2409 group 1), big-endian hex.
+/// The 768-bit MODP prime MSE uses, big-endian hex.
+///
+/// It is RFC 2409 group 1 with the MSE-specific tail: the standard group ends
+/// `...a63a3620ffffffffffffffff`, while MSE peers agree on
+/// `...a63a36210000000000090563`. Using the RFC prime makes every key
+/// exchange with a standard client produce a different shared secret.
 const PRIME_HEX: &str = concat!(
     "ffffffffffffffffc90fdaa22168c234c4c6628b80dc1cd1",
     "29024e088a67cc74020bbea63b139b22514a08798e3404dd",
     "ef9519b3cd3a431b302b0a6df25f14374fe1356d6d51c245",
-    "e485b576625e7ec6f44c42e9a63a3620ffffffffffffffff",
+    "e485b576625e7ec6f44c42e9a63a36210000000000090563",
 );
 
 fn prime() -> Limbs {
@@ -311,31 +316,30 @@ pub fn connect(mut stream: TcpStream, info_hash: &[u8; 20]) -> io::Result<Encryp
     stream.read_exact(&mut remote_public)?;
     let shared = mod_pow(&remote_public, &private_key);
 
-    // Prove knowledge of the shared secret.
-    let verification = hash(&[b"req1", &shared]);
-    stream.write_all(&verification)?;
-
-    let mut remote_verification = [0u8; 20];
-    stream.read_exact(&mut remote_verification)?;
-    let secret_key = hash(&[b"key", &shared]);
-    let expected = hash(&[b"req2", &secret_key]);
+    // Prove knowledge of the shared secret and name the torrent in one
+    // write: req1 followed by req2 xor req3. The responder expects both
+    // hashes back to back; waiting for a reply hash before sending req2 is
+    // what standard clients do not do.
+    let req1 = hash(&[b"req1", &shared]);
+    let req2 = hash(&[b"req2", info_hash]);
     let req3 = hash(&[b"req3", &shared]);
-    let remote_req2: Vec<u8> = remote_verification
-        .iter()
-        .zip(req3.iter())
-        .map(|(a, b)| a ^ b)
-        .collect();
-    if remote_req2 != expected {
-        return Err(invalid("MSE synchronisation hash mismatch"));
+    let mut synchronisation = [0u8; 40];
+    synchronisation[..20].copy_from_slice(&req1);
+    for index in 0..20 {
+        synchronisation[20 + index] = req2[index] ^ req3[index];
     }
+    stream.write_all(&synchronisation)?;
 
     // RC4 keys are direction-specific and bound to the torrent.
-    let mut encrypt = Rc4::new(&hash(&[b"keyA", &shared, info_hash]));
-    let mut decrypt = Rc4::new(&hash(&[b"keyB", &shared, info_hash]));
+    let key_a = hash(&[b"keyA", &shared, info_hash]);
+    let key_b = hash(&[b"keyB", &shared, info_hash]);
+    let mut encrypt = Rc4::new(&key_a);
+    let mut decrypt = Rc4::new(&key_b);
     encrypt.discard(RC4_DISCARD);
     decrypt.discard(RC4_DISCARD);
 
-    // Offer RC4 and send the VC block.
+    // Offer RC4 and send the VC block. Ours is the only one carrying an
+    // initial-payload length (len(IA) + IA).
     let pad_len = (util::random_u32() % 512) as usize;
     let pad = util::random_bytes(pad_len);
     let mut vc = Vec::with_capacity(8 + 4 + 2 + pad.len() + 2);
@@ -347,30 +351,64 @@ pub fn connect(mut stream: TcpStream, info_hash: &[u8; 20]) -> io::Result<Encryp
     encrypt.apply(&mut vc);
     stream.write_all(&vc)?;
 
-    // The peer's answer: VC, selected crypto, padding, initial payload.
-    let mut header = [0u8; 14];
-    read_encrypted(&mut stream, &mut decrypt, &mut header)?;
-    if header[..8] != [0u8; 8] {
+    // The responder may send up to MAX_PEER_PADDING plaintext bytes (PadB)
+    // between its DH key and its encrypted VC, so the VC is found by scanning
+    // for the window that decrypts to the all-zero verification constant.
+    let window = find_vc(&mut stream, &key_b)?;
+    let mut verification = window;
+    decrypt.apply(&mut verification);
+    if verification != [0u8; 8] {
         return Err(invalid("bad MSE VC"));
     }
-    let selected = u32::from_be_bytes(header[8..12].try_into().unwrap());
+
+    // The responder's VC is VC, selected crypto and padding. Unlike ours it
+    // has no initial-payload length: bytes after padD are stream data.
+    let mut header = [0u8; 6];
+    read_encrypted(&mut stream, &mut decrypt, &mut header)?;
+    let selected = u32::from_be_bytes(header[0..4].try_into().unwrap());
     if selected & CRYPTO_RC4 == 0 {
         return Err(invalid("peer selected an unsupported crypto mode"));
     }
-    let pad_len = u16::from_be_bytes(header[12..14].try_into().unwrap()) as usize;
-    let mut tail = vec![0u8; pad_len + 2];
-    read_encrypted(&mut stream, &mut decrypt, &mut tail)?;
-    let initial_len = u16::from_be_bytes(tail[pad_len..pad_len + 2].try_into().unwrap()) as usize;
-    if initial_len > 0 {
-        let mut initial = vec![0u8; initial_len];
-        read_encrypted(&mut stream, &mut decrypt, &mut initial)?;
-    }
+    let pad_len = u16::from_be_bytes(header[4..6].try_into().unwrap()) as usize;
+    let mut pad = vec![0u8; pad_len];
+    read_encrypted(&mut stream, &mut decrypt, &mut pad)?;
 
     Ok(EncryptedStream {
         inner: stream,
         encrypt,
         decrypt,
     })
+}
+
+/// Maximum plaintext padding a peer may put before its VC (PadB).
+const MAX_PEER_PADDING: usize = 512;
+
+/// Read past the responder's plaintext padding to its encrypted VC.
+///
+/// RC4 is a stream, so the keystream the VC is encrypted with is fixed: the
+/// first eight bytes after the 1024-byte discard. A rolling window over the
+/// incoming bytes therefore finds the VC without rewinding the cipher.
+fn find_vc(stream: &mut TcpStream, key: &[u8; 20]) -> io::Result<[u8; 8]> {
+    let mut probe = Rc4::new(key);
+    probe.discard(RC4_DISCARD);
+    let mut mask = [0u8; 8];
+    probe.apply(&mut mask); // zeros XOR keystream = keystream
+
+    let mut window = [0u8; 8];
+    for _ in 0..MAX_PEER_PADDING + window.len() {
+        let mut byte = [0u8; 1];
+        stream.read_exact(&mut byte)?;
+        window.rotate_left(1);
+        window[7] = byte[0];
+        if window
+            .iter()
+            .zip(mask.iter())
+            .all(|(byte, mask)| byte ^ mask == 0)
+        {
+            return Ok(window);
+        }
+    }
+    Err(invalid("MSE VC not found"))
 }
 
 #[cfg(test)]
