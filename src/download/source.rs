@@ -226,6 +226,152 @@ impl Discovery {
     }
 }
 
+/// Peer addresses discovered while a download runs, routed to whoever can use
+/// them.
+///
+/// The DHT lookup, tracker announces, LSD and LAN discovery all stream
+/// addresses into one channel. A forwarder thread deduplicates them and hands
+/// each address to the metadata fetchers while metadata is still missing, and
+/// to the download pool once it exists. That way the first peers are being
+/// contacted while the lookup is still running, instead of after it completes.
+pub(super) struct PeerRouter {
+    state: Mutex<RouterState>,
+    /// Wakes a metadata worker waiting for the next address.
+    ready: Condvar,
+}
+
+struct RouterState {
+    /// Every unique address seen, also the pool seed.
+    discovered: BTreeSet<SocketAddr>,
+    /// Addresses waiting for a metadata worker (before the pool exists).
+    pending: VecDeque<SocketAddr>,
+    /// The download pool, once the download has started.
+    pool: Option<Arc<PeerPool>>,
+    /// The discovery channel is closed: no more addresses will arrive.
+    channel_closed: bool,
+    /// Discovery threads still running; workers wait for them before giving
+    /// up, because the next lookup round may still produce peers.
+    discovering: usize,
+}
+
+/// Upper bound on routed addresses, matching the pool's own limit.
+const ROUTED_PEER_LIMIT: usize = 10_000;
+
+impl PeerRouter {
+    pub(super) fn new() -> Self {
+        Self {
+            state: Mutex::new(RouterState {
+                discovered: BTreeSet::new(),
+                pending: VecDeque::new(),
+                pool: None,
+                channel_closed: false,
+                discovering: 0,
+            }),
+            ready: Condvar::new(),
+        }
+    }
+
+    /// Route one discovered address: to a waiting metadata worker, or to the
+    /// download pool once it exists.
+    pub(super) fn route(&self, address: SocketAddr) {
+        if address.port() == 0 {
+            return;
+        }
+        let mut state = self.state.lock().unwrap();
+        if state.discovered.len() >= ROUTED_PEER_LIMIT || !state.discovered.insert(address) {
+            return;
+        }
+        if let Some(pool) = state.pool.as_ref() {
+            pool.add(address);
+        } else {
+            state.pending.push_back(address);
+            self.ready.notify_one();
+        }
+    }
+
+    /// Take one address for a metadata worker, waiting up to `timeout` for
+    /// more to arrive.
+    ///
+    /// `None` means nothing arrived in time; the caller re-checks
+    /// [`PeerRouter::finished`] to decide whether to keep waiting.
+    pub(super) fn take(&self, timeout: Duration) -> Option<SocketAddr> {
+        let mut state = self.state.lock().unwrap();
+        if let Some(address) = state.pending.pop_front() {
+            return Some(address);
+        }
+        let (next, _) = self.ready.wait_timeout(state, timeout).unwrap();
+        state = next;
+        state.pending.pop_front()
+    }
+
+    /// Whether discovery is over and every address has been taken.
+    pub(super) fn finished(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state.channel_closed && state.discovering == 0 && state.pending.is_empty()
+    }
+
+    /// Mark the discovery channel as closed (the forwarder saw its end).
+    fn channel_closed(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.channel_closed = true;
+        self.ready.notify_all();
+    }
+
+    /// Register a discovery thread so workers know more may be coming.
+    pub(super) fn start_discovery(&self) {
+        self.state.lock().unwrap().discovering += 1;
+    }
+
+    /// Report a discovery thread as finished, waking waiting workers.
+    pub(super) fn finish_discovery(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.discovering = state.discovering.saturating_sub(1);
+        self.ready.notify_all();
+    }
+
+    /// Hand the download pool every address discovered so far — including
+    /// ones metadata workers already tried — and route all future discoveries
+    /// straight into it.
+    pub(super) fn attach_pool(&self, pool: Arc<PeerPool>) {
+        let mut state = self.state.lock().unwrap();
+        let addresses: Vec<SocketAddr> = state.discovered.iter().copied().collect();
+        for address in addresses {
+            pool.add(address);
+        }
+        state.pending.clear();
+        state.pool = Some(pool);
+        self.ready.notify_all();
+    }
+
+    /// How many unique addresses have been discovered so far.
+    pub(super) fn discovered(&self) -> usize {
+        self.state.lock().unwrap().discovered.len()
+    }
+
+    /// Whether anything at all has been discovered.
+    pub(super) fn is_empty(&self) -> bool {
+        self.discovered() == 0
+    }
+}
+
+/// Marks one discovery thread as running for its whole life, so workers know
+/// more addresses may be coming while it runs — and never wait for a thread
+/// that has already returned, panicked or exited early.
+struct DiscoveryGuard<'a>(&'a PeerRouter);
+
+impl DiscoveryGuard<'_> {
+    fn new(router: &PeerRouter) -> DiscoveryGuard<'_> {
+        router.start_discovery();
+        DiscoveryGuard(router)
+    }
+}
+
+impl Drop for DiscoveryGuard<'_> {
+    fn drop(&mut self) {
+        self.0.finish_discovery();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_source(
     info_hash: [u8; 20],
