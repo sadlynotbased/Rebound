@@ -75,15 +75,25 @@ const LOSS_MULTIPLIER: i64 = 50;
 /// at `capacity`, so memory is bounded even on a fast link.
 pub(super) struct DelayWindow {
     /// Every retained sample, oldest first, for time and capacity expiry.
-    samples: VecDeque<(Instant, u32)>,
+    samples: VecDeque<Sample>,
     /// Candidate minima in non-decreasing order; the front is the minimum.
     ///
     /// A sample that is followed by a smaller one can never be the minimum
     /// again, so it is dropped from here even though it stays in `samples`
     /// until it expires. This keeps `min` cheap without unbounded memory.
-    minima: VecDeque<(Instant, u32)>,
+    /// Entries are matched to samples by `id`, never by timestamp, because
+    /// several samples can share one `Instant`.
+    minima: VecDeque<(u64, u32)>,
+    /// Identifier for the next sample, unique for the life of the window.
+    next_id: u64,
     window: Duration,
     capacity: usize,
+}
+
+/// One delay sample with its unique identifier.
+struct Sample {
+    id: u64,
+    at: Instant,
 }
 
 impl DelayWindow {
@@ -91,6 +101,7 @@ impl DelayWindow {
         Self {
             samples: VecDeque::new(),
             minima: VecDeque::new(),
+            next_id: 0,
             window,
             capacity: capacity.max(1),
         }
@@ -102,27 +113,29 @@ impl DelayWindow {
         if self.samples.len() >= self.capacity {
             self.pop_oldest();
         }
-        self.samples.push_back((now, sample));
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        self.samples.push_back(Sample { id, at: now });
         while self.minima.back().is_some_and(|&(_, back)| back >= sample) {
             self.minima.pop_back();
         }
-        self.minima.push_back((now, sample));
+        self.minima.push_back((id, sample));
     }
 
     /// Drop the oldest sample, keeping the minima queue in step.
     fn pop_oldest(&mut self) {
-        let Some((at, _)) = self.samples.pop_front() else {
+        let Some(sample) = self.samples.pop_front() else {
             return;
         };
-        if self.minima.front().is_some_and(|&(min_at, _)| min_at == at) {
+        if self.minima.front().is_some_and(|&(id, _)| id == sample.id) {
             self.minima.pop_front();
         }
     }
 
     /// Drop samples older than the window.
     fn expire(&mut self, now: Instant) {
-        while let Some(&(at, _)) = self.samples.front() {
-            if now.saturating_duration_since(at) > self.window {
+        while let Some(sample) = self.samples.front() {
+            if now.saturating_duration_since(sample.at) > self.window {
                 self.pop_oldest();
             } else {
                 break;

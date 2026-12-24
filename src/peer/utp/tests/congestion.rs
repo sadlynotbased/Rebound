@@ -156,3 +156,20 @@ fn window_never_drops_below_the_minimum() {
     }
     assert_eq!(congestion.cwnd(), MIN_CWND);
 }
+
+/// Samples can share an Instant when the clock is coarse. Capacity eviction
+/// must remove the oldest sample by identity, never a live minimum that
+/// merely has the same timestamp.
+#[test]
+fn capacity_eviction_matches_samples_by_id_not_timestamp() {
+    let mut window = DelayWindow::new(Duration::from_secs(120), 2);
+    let now = Instant::now();
+    window.sample(now, 20);
+    window.sample(now, 10);
+    assert_eq!(window.min(), Some(10));
+
+    // The oldest sample (20) is evicted; the minimum (10) has the same
+    // timestamp but a different id and must survive.
+    window.sample(now, 30);
+    assert_eq!(window.min(), Some(10));
+}
