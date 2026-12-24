@@ -65,6 +65,8 @@ pub(super) fn run_workers(
             let info_hash = shared.info_hash;
             let use_dht = options.enable_dht && !shared.private;
             let port = options.port;
+            // Re-announces carry the current progress, not a stale zero.
+            let left = shared.left();
             thread::spawn(move || {
                 refresh_peers(
                     &pool_refresh,
@@ -72,6 +74,7 @@ pub(super) fn run_workers(
                     &info_hash,
                     &peer_id,
                     port,
+                    left,
                     use_dht,
                 );
                 pool_refresh.finish_refresh();
@@ -110,11 +113,12 @@ pub(super) fn refresh_peers(
     info_hash: &[u8; 20],
     peer_id: &[u8; 20],
     port: u16,
+    left: u64,
     use_dht: bool,
 ) {
     let mut found = Vec::new();
     if !trackers.is_empty() {
-        found.extend(announce_all(trackers, info_hash, peer_id, port));
+        found.extend(announce_all(trackers, info_hash, peer_id, port, left));
     }
     if use_dht {
         let config = dht::Config {

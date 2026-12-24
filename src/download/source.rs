@@ -319,10 +319,18 @@ pub(super) fn run_source(
     if !tracker_list.is_empty() {
         eprintln!("announcing to {} tracker(s)...", tracker_list.len());
     }
-    let mut peer_set: BTreeSet<SocketAddr> =
-        announce_all(&tracker_list, &info_hash, &peer_id, options.port)
-            .into_iter()
-            .collect();
+    // Report the real number of bytes left to the tracker. A magnet does not
+    // know the torrent size yet, so it starts at zero and refreshes later.
+    let initial_left = initial_left(info_dict.as_deref());
+    let mut peer_set: BTreeSet<SocketAddr> = announce_all(
+        &tracker_list,
+        &info_hash,
+        &peer_id,
+        options.port,
+        initial_left,
+    )
+    .into_iter()
+    .collect();
 
     if let Some(handle) = dht_handle {
         eprintln!("looking up peers in the DHT...");
@@ -359,7 +367,13 @@ pub(super) fn run_source(
                 .collect();
             if !fresh.is_empty() {
                 eprintln!("  local tracker: {}", fresh.join(", "));
-                peer_set.extend(announce_all(&fresh, &info_hash, &peer_id, options.port));
+                peer_set.extend(announce_all(
+                    &fresh,
+                    &info_hash,
+                    &peer_id,
+                    options.port,
+                    initial_left,
+                ));
                 tracker_list.extend(fresh);
             }
         }
@@ -497,12 +511,21 @@ pub(super) fn run_source(
     Ok(())
 }
 
+/// Bytes left for the first announce: the whole torrent, when its metadata is
+/// already known. A magnet has none yet and announces zero.
+pub(super) fn initial_left(info: Option<&[u8]>) -> u64 {
+    info.and_then(|info| metadata::parse_info(info).ok())
+        .map(|info| info.total_length)
+        .unwrap_or(0)
+}
+
 /// Announce to every tracker in parallel and collect the unique peers.
 pub(super) fn announce_all(
     trackers: &[String],
     info_hash: &[u8; 20],
     peer_id: &[u8; 20],
     port: u16,
+    left: u64,
 ) -> Vec<SocketAddr> {
     let request = AnnounceRequest {
         info_hash: *info_hash,
@@ -510,7 +533,7 @@ pub(super) fn announce_all(
         port,
         uploaded: 0,
         downloaded: 0,
-        left: 0,
+        left,
         event: Event::Started,
     };
 

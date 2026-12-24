@@ -35,6 +35,24 @@ fn decision_covers_download_partial_and_skip() {
 }
 
 #[test]
+fn the_initial_announce_reports_the_torrent_size() {
+    use crate::bencode::Value;
+
+    let info = Value::dict([
+        ("name", Value::text("a.bin")),
+        ("length", Value::int(100)),
+        ("piece length", Value::int(16)),
+        ("pieces", Value::bytes(vec![0u8; 7 * 20])),
+    ]);
+    let encoded = crate::bencode::encode_to_vec(&info);
+    assert_eq!(initial_left(Some(&encoded)), 100);
+    // A magnet does not know the size yet.
+    assert_eq!(initial_left(None), 0);
+    // Malformed metadata falls back to zero instead of failing discovery.
+    assert_eq!(initial_left(Some(b"not bencode")), 0);
+}
+
+#[test]
 fn scans_regular_files_recursively() {
     let directory = std::env::temp_dir().join(format!(
         "rebound-local-data-{}-{}",
