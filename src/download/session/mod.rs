@@ -34,6 +34,22 @@ impl PieceJob {
         let begin = block * wire::BLOCK_SIZE;
         (self.buffer.len() as u32 - begin).min(wire::BLOCK_SIZE)
     }
+
+    /// Whether `block` is one we asked for and have not received yet.
+    ///
+    /// Blocks past `requested` are unsolicited: a peer may send anything, but
+    /// counting it would make `received_count` exceed `requested`.
+    pub(super) fn accepts_block(&self, block: u32) -> bool {
+        block < self.block_count && block < self.requested && !self.received[block as usize]
+    }
+
+    /// Requested blocks still owed by this peer when it rejects the piece.
+    ///
+    /// Saturating: unsolicited blocks may have pushed `received_count` past
+    /// `requested` before they were rejected.
+    pub(super) fn rejected_in_flight(&self) -> u32 {
+        self.requested.saturating_sub(self.received_count)
+    }
 }
 
 pub(super) fn request_block(
@@ -362,7 +378,10 @@ pub(super) fn run_peer(
                     if let Some(path) = hashpiece_path.take() {
                         job.merkle_path = Some(path);
                     }
-                    if block >= job.block_count || job.received[block as usize] {
+                    if !job.accepts_block(block) {
+                        // Never count a block we did not request: otherwise a
+                        // peer could inflate `received_count` past
+                        // `requested` and the reject accounting underflows.
                         continue;
                     }
                     let expected = job.block_length(block) as usize;
@@ -444,7 +463,13 @@ pub(super) fn run_peer(
                                 requeue_hash_piece(shared, piece);
                             }
                         } else {
-                            shared.complete_piece(job.index, &job.buffer)?;
+                            // The job is no longer in `jobs`, so the cleanup at
+                            // the end of the session cannot requeue it: put it
+                            // back before reporting the storage error.
+                            if let Err(error) = shared.complete_piece(job.index, &job.buffer) {
+                                shared.requeue(job.index);
+                                return Err(error);
+                            }
                             wire::write_message(stream, &wire::Message::Have(job.index))?;
                         }
                     }
@@ -588,7 +613,7 @@ pub(super) fn run_peer(
                 Some(wire::Message::RejectRequest { index, .. }) => {
                     if let Some(position) = jobs.iter().position(|job| job.index == index) {
                         let job = jobs.remove(position);
-                        in_flight = in_flight.saturating_sub(job.requested - job.received_count);
+                        in_flight = in_flight.saturating_sub(job.rejected_in_flight());
                         shared.requeue(job.index);
                     }
                 }

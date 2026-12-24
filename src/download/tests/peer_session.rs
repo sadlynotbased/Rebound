@@ -48,6 +48,7 @@ fn uploads_pieces_to_interested_peers() {
             wanted
         },
         have: Mutex::new(have),
+        servable: all_pieces(1),
         availability: Mutex::new(vec![0]),
         queue: Mutex::new(VecDeque::new()),
         storage: Mutex::new(storage),

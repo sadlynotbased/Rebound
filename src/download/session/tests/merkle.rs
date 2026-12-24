@@ -51,6 +51,7 @@ fn merkle_shared() -> (Arc<Shared>, PathBuf, Vec<Vec<u8>>) {
         num_pieces: 2,
         wanted,
         have: Mutex::new(Bitfield::new(2)),
+        servable: all_pieces(2),
         availability: Mutex::new(vec![0; 2]),
         queue: Mutex::new(VecDeque::from(vec![0u32, 1])),
         storage: Mutex::new(storage),
@@ -65,6 +66,40 @@ fn merkle_shared() -> (Arc<Shared>, PathBuf, Vec<Vec<u8>>) {
         super_seed: None,
     });
     (shared, directory, data)
+}
+
+#[test]
+fn the_last_piece_records_its_leaf_before_finishing() {
+    let (shared, directory, data) = merkle_shared();
+    let leaves = shared.merkle_leaves.as_ref().unwrap();
+    // Hold the leaf lock so `complete_piece` has to wait for it.
+    let guard = leaves.lock().unwrap();
+    let worker_shared = Arc::clone(&shared);
+    let payload = data[0].clone();
+    let worker = thread::spawn(move || worker_shared.complete_piece(0, &payload).unwrap());
+
+    // The piece must not be counted as done while its leaf is unrecorded:
+    // `complete_piece` keeps the `have` lock until the leaf is written.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if shared.have.try_lock().is_err() {
+            // Blocked on the leaf lock while still holding `have`: correct.
+            break;
+        }
+        assert_eq!(
+            shared.remaining.load(Ordering::Relaxed),
+            2,
+            "remaining dropped before the Merkle leaf was recorded"
+        );
+        assert!(Instant::now() < deadline, "complete_piece never blocked");
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(shared.remaining.load(Ordering::Relaxed), 2);
+    drop(guard);
+    worker.join().unwrap();
+    assert_eq!(shared.remaining.load(Ordering::Relaxed), 1);
+    assert!(shared.merkle_leaves.as_ref().unwrap().lock().unwrap()[0].is_some());
+    std::fs::remove_dir_all(directory).unwrap();
 }
 
 /// BEP 30 hash list for `piece`: own hash, sibling and uncles to the root.
@@ -290,6 +325,7 @@ fn serving_shared(label: &str, piece_count: usize, with_layers: bool) -> Serving
         num_pieces: piece_count,
         wanted: Bitfield::new(piece_count),
         have: Mutex::new(Bitfield::new(piece_count)),
+        servable: all_pieces(piece_count),
         availability: Mutex::new(vec![0; piece_count]),
         queue: Mutex::new(VecDeque::new()),
         storage: Mutex::new(storage),

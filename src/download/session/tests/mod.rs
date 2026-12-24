@@ -2,6 +2,7 @@ use super::*;
 use crate::bencode::Value;
 use crate::metadata::FileEntry;
 
+mod errors;
 mod hashpiece;
 mod holepunch;
 mod merkle;
@@ -58,6 +59,7 @@ fn idle_shared_for(info_hash: [u8; 20]) -> (Arc<Shared>, PathBuf) {
             wanted
         },
         have: Mutex::new(have),
+        servable: all_pieces(1),
         availability: Mutex::new(vec![0]),
         queue: Mutex::new(VecDeque::new()),
         storage: Mutex::new(storage),

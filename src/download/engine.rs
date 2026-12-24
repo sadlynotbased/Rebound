@@ -1,7 +1,10 @@
 use super::*;
 
 /// Pieces to download: real-file pieces narrowed to a BEP 53 selection.
-fn wanted_pieces_for(info: &TorrentInfo, selection: Option<&metadata::FileSelection>) -> Bitfield {
+pub(super) fn wanted_pieces_for(
+    info: &TorrentInfo,
+    selection: Option<&metadata::FileSelection>,
+) -> Bitfield {
     let mut wanted = wanted_pieces(info);
     if let Some(selection) = selection {
         for (index, selected) in info.selected_pieces(selection).into_iter().enumerate() {
@@ -11,6 +14,72 @@ fn wanted_pieces_for(info: &TorrentInfo, selection: Option<&metadata::FileSelect
         }
     }
     wanted
+}
+
+/// Pieces whose whole byte range is stored for a BEP 53 selection.
+///
+/// A piece that spans a selected and an unselected file is downloaded (to
+/// verify it) but its unselected bytes are discarded, so it must not be
+/// advertised or served.
+pub(super) fn servable_pieces(
+    info: &TorrentInfo,
+    selection: Option<&metadata::FileSelection>,
+) -> Bitfield {
+    let mut servable = all_pieces(info.piece_count());
+    let Some(selection) = selection else {
+        return servable;
+    };
+    if info.piece_length == 0 {
+        return servable;
+    }
+    let mut start = 0u64;
+    for (index, file) in info.files.iter().enumerate() {
+        let end = start.saturating_add(file.length);
+        if file.length > 0 && !file.padding && !selection.is_selected(index) {
+            let first = start / info.piece_length;
+            let last = (end - 1) / info.piece_length;
+            for piece in first..=last {
+                servable.clear(piece as usize);
+            }
+        }
+        start = end;
+    }
+    servable
+}
+
+/// Whether every wanted piece can still be checked with a BEP 53 selection.
+///
+/// A selection skips the final whole-torrent root checks, because the Merkle
+/// trees of partially selected files are incomplete. That is only safe when
+/// each piece already has an immediate hash: SHA-1 piece hashes, or a BEP 52
+/// piece-layer hash (a single-piece file's root counts too).
+pub(super) fn selection_is_verifiable(
+    wanted: &Bitfield,
+    has_piece_hashes: bool,
+    merkle_root: Option<[u8; 20]>,
+    v2: Option<&Bep52>,
+    v2_only: bool,
+) -> bool {
+    // A BEP 30 torrent known only by its root hash accepts pieces
+    // provisionally; with the final check disabled that would be unverified.
+    if merkle_root.is_some() && !has_piece_hashes {
+        return false;
+    }
+    if v2_only {
+        if let Some(v2) = v2 {
+            for (index, entry) in v2.pieces.iter().enumerate() {
+                if !wanted.get(index) {
+                    continue;
+                }
+                if let Some(entry) = entry {
+                    if entry.expected(&v2.layers).is_none() {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -41,6 +110,13 @@ pub(super) fn download_pieces(
     // tests) stay unchanged.
     let selection_active = storage.selection().is_some();
     let wanted = wanted_pieces_for(info, storage.selection());
+    if selection_active
+        && !selection_is_verifiable(&wanted, has_piece_hashes, merkle_root, v2.as_ref(), v2_only)
+    {
+        return Err(DownloadError::Metadata(
+            "file selection needs per-piece hashes to verify the download".to_string(),
+        ));
+    }
 
     // Resume: hash what is already on disk and keep the good pieces.
     let mut have = Bitfield::new(num_pieces);
@@ -136,10 +212,19 @@ pub(super) fn download_pieces(
     let queue: VecDeque<u32> = (0..num_pieces as u32)
         .filter(|index| wanted.get(*index as usize) && !have.get(*index as usize))
         .collect();
+    // Pieces spanning an unselected file can be downloaded but not served.
+    let servable = servable_pieces(info, storage.selection());
     // BEP 16 only applies once we are a seed: while pieces are still missing
     // the peer needs the normal bitfield to download them.
-    let super_seed =
-        (options.super_seed && remaining == 0).then(|| Mutex::new(SuperSeed::new(wanted.clone())));
+    let super_seed = (options.super_seed && remaining == 0).then(|| {
+        let mut available = servable.clone();
+        for index in 0..num_pieces {
+            if !wanted.get(index) {
+                available.clear(index);
+            }
+        }
+        Mutex::new(SuperSeed::new(available))
+    });
     let started = Instant::now();
     let (info_hash_v2, v2_pieces, v2_layers) = match v2 {
         Some(v2) => (Some(v2.info_hash), v2.pieces, v2.layers),
@@ -170,6 +255,7 @@ pub(super) fn download_pieces(
         num_pieces,
         wanted,
         have: Mutex::new(have),
+        servable,
         availability: Mutex::new(vec![0; num_pieces]),
         queue: Mutex::new(queue),
         storage: Mutex::new(storage),
@@ -213,7 +299,9 @@ pub(super) fn download_pieces(
     } else {
         for url in web_seeds {
             let shared = Arc::clone(&shared);
-            let url = url.clone();
+            // BEP 19: a url-list entry ending in `/` is a directory, so the
+            // torrent name is the file name inside it.
+            let url = single_file_web_seed_url(url, &info.name);
             web_handles.push(thread::spawn(move || {
                 download_from_web_seed("web seed", shared, |piece, shared| {
                     fetch_piece_from_web_seed(&url, piece, shared)
@@ -329,6 +417,53 @@ mod selection_tests {
             total_length: 48,
             private: false,
         }
+    }
+
+    #[test]
+    fn selection_is_refused_when_pieces_cannot_be_verified() {
+        // A Merkle torrent known only by its root hash: pieces are accepted
+        // provisionally, and a selection turns the final root check off.
+        let mut info = three_file_info();
+        info.pieces = vec![[0x77u8; 20]];
+        assert!(!info.has_piece_hashes());
+        let selection = metadata::FileSelection::from_indices(&info, &[1]).unwrap();
+        let directory = std::env::temp_dir().join(format!(
+            "rebound-selection-unverifiable-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let storage = Storage::create_with_selection(&directory, &info, Some(&selection)).unwrap();
+        let options = Options {
+            listen: false,
+            seed: false,
+            enable_dht: false,
+            enable_lsd: false,
+            // Keep the would-be download short if the refusal is removed.
+            idle_timeout: Duration::from_millis(100),
+            refresh_interval: Duration::from_secs(3600),
+            ..Options::default()
+        };
+        let result = download_pieces(
+            &[],
+            &info,
+            Some([0x77u8; 20]),
+            &[0u8; 20],
+            &[0u8; 20],
+            storage,
+            false,
+            &[],
+            &[],
+            &[],
+            1,
+            None,
+            &options,
+        );
+        assert!(matches!(result, Err(DownloadError::Metadata(_))));
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
