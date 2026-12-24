@@ -1,8 +1,9 @@
 //! Unit tests for local tracker discovery.
 
 use super::message::RESPONSE_FLAGS;
-use super::name::{decode_name, MAX_JUMPS, MAX_LABELS};
+use super::name::{decode_name, encode_name, MAX_JUMPS, MAX_LABELS};
 use super::*;
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
@@ -190,6 +191,32 @@ fn rejects_too_many_labels_and_pointer_chains() {
     }
     let mut offset = last;
     assert!(decode_name(&bytes, &mut offset).is_none());
+}
+
+#[test]
+fn compression_registers_only_fully_written_suffixes() {
+    // Too long for one wire name, so encoding stops part-way through.
+    let long = Name::new((0..100).map(|index| format!("label{index:03}")));
+    let mut out = Vec::new();
+    let mut names = HashMap::new();
+    encode_name(&long, &mut out, &mut names);
+    assert!(!names.is_empty());
+    for (suffix, offset) in &names {
+        let mut offset = usize::from(*offset);
+        let decoded = decode_name(&out, &mut offset).unwrap();
+        assert_eq!(decoded.labels(), suffix.as_slice());
+    }
+}
+
+#[test]
+fn invalid_labels_are_dropped_from_names() {
+    let name = Name::new(vec![
+        "a".to_string(),
+        String::new(),
+        "b".repeat(64),
+        "c".to_string(),
+    ]);
+    assert_eq!(name.labels(), &["a".to_string(), "c".to_string()]);
 }
 
 #[test]

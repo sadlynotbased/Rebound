@@ -8,7 +8,7 @@ use super::service::{
     host_name, info_hash_from_subtype, instance_name, service_name, subtype_name,
 };
 use crate::util;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
 use std::time::{Duration, Instant};
@@ -45,6 +45,8 @@ pub struct Zeroconf {
     host: Name,
     addresses: Vec<IpAddr>,
     services: HashMap<[u8; 20], u16>,
+    /// Peers parsed from received datagrams but not returned yet.
+    pending: VecDeque<Peer>,
 }
 
 impl Zeroconf {
@@ -116,6 +118,7 @@ impl Zeroconf {
             peer_id,
             addresses,
             services: HashMap::new(),
+            pending: VecDeque::new(),
         }
     }
 
@@ -168,18 +171,38 @@ impl Zeroconf {
     /// Returns `Ok(None)` on the short read timeout or when the datagram is
     /// not a usable response.
     pub fn recv(&mut self) -> io::Result<Option<Peer>> {
-        let Some((message, from)) = self.recv_message()? else {
+        if self.pending.is_empty() && !self.fill_pending()? {
             return Ok(None);
-        };
-        self.answer_queries(&message)?;
-        Ok(parse_peers(&message, None, Some(from.ip()))
-            .into_iter()
-            .next())
+        }
+        Ok(self.pending.pop_front())
     }
 
     /// Like [`Zeroconf::recv`], but only returns peers for `info_hash`.
+    /// Peers for other torrents stay queued for a later call.
     pub fn recv_for(&mut self, info_hash: &[u8; 20]) -> io::Result<Option<Peer>> {
-        Ok(self.recv()?.filter(|peer| peer.info_hash == *info_hash))
+        loop {
+            if let Some(index) = self
+                .pending
+                .iter()
+                .position(|peer| peer.info_hash == *info_hash)
+            {
+                return Ok(self.pending.remove(index));
+            }
+            if !self.fill_pending()? {
+                return Ok(None);
+            }
+        }
+    }
+
+    /// Receive one datagram and queue every peer it carries.
+    fn fill_pending(&mut self) -> io::Result<bool> {
+        let Some((message, from)) = self.recv_message()? else {
+            return Ok(false);
+        };
+        self.answer_queries(&message)?;
+        self.pending
+            .extend(parse_peers(&message, None, Some(from.ip())));
+        Ok(true)
     }
 
     /// Browse for peers of `info_hash` until `timeout` expires.

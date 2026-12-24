@@ -39,8 +39,15 @@ impl Name {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
+        // Keep the invariant that every label is encodable: compression maps
+        // suffixes to wire offsets, which is only sound for labels that are
+        // actually written.
         Self {
-            labels: labels.into_iter().map(Into::into).collect(),
+            labels: labels
+                .into_iter()
+                .map(Into::into)
+                .filter(|label: &String| !label.is_empty() && label.len() <= MAX_LABEL)
+                .collect(),
         }
     }
 
@@ -117,17 +124,33 @@ impl fmt::Display for Name {
 /// name is capped at 255 bytes, so encoding never panics on odd input.
 pub(crate) fn encode_name(name: &Name, out: &mut Vec<u8>, names: &mut HashMap<Vec<String>, u16>) {
     let labels = name.labels();
-    let start = out.len();
+    // Only this many labels fit in one wire name; the rest are dropped.
+    let mut written_end = 0;
+    let mut used = 0;
     for (index, label) in labels.iter().enumerate() {
+        if label.is_empty() || label.len() > MAX_LABEL {
+            continue;
+        }
+        // Leave room for the length byte and the terminating root.
+        if used + 1 + label.len() + 1 > MAX_NAME {
+            break;
+        }
+        used += 1 + label.len();
+        written_end = index + 1;
+    }
+
+    for (index, label) in labels.iter().enumerate() {
+        if index >= written_end {
+            break;
+        }
         let bytes = label.as_bytes();
         if bytes.is_empty() || bytes.len() > MAX_LABEL {
             continue;
         }
-        // Leave room for the length byte and the terminating root.
-        if out.len() - start + 1 + bytes.len() + 1 > MAX_NAME {
-            break;
-        }
-        let suffix = labels[index..].to_vec();
+        // The wire name from here is exactly this prefix of the labels, so
+        // that is what a compression pointer may be registered for. Using
+        // the whole remainder would register labels that get dropped.
+        let suffix = labels[index..written_end].to_vec();
         if let Some(&offset) = names.get(&suffix) {
             out.extend_from_slice(&(POINTER | offset).to_be_bytes());
             return;

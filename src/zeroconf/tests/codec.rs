@@ -90,6 +90,32 @@ fn encoding_compresses_repeated_names() {
 }
 
 #[test]
+fn compression_registers_only_fully_written_suffixes() {
+    // Too long for one wire name, so encoding stops part-way through.
+    let long = Name::new((0..100).map(|index| format!("label{index:03}")));
+    let mut out = Vec::new();
+    let mut names = HashMap::new();
+    encode_name(&long, &mut out, &mut names);
+    assert!(!names.is_empty());
+    for (suffix, offset) in &names {
+        let mut offset = usize::from(*offset);
+        let decoded = decode_name(&out, &mut offset).unwrap();
+        assert_eq!(decoded.labels(), suffix.as_slice());
+    }
+}
+
+#[test]
+fn invalid_labels_are_dropped_from_names() {
+    let name = Name::new(vec![
+        "a".to_string(),
+        String::new(),
+        "b".repeat(64),
+        "c".to_string(),
+    ]);
+    assert_eq!(name.labels(), &["a".to_string(), "c".to_string()]);
+}
+
+#[test]
 fn roundtrips_srv_txt_and_address_records() {
     let instance = instance_name(&PEER_ID);
     let host = host_name(&PEER_ID);
