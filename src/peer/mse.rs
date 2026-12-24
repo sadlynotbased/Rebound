@@ -387,7 +387,10 @@ const MAX_PEER_PADDING: usize = 512;
 ///
 /// RC4 is a stream, so the keystream the VC is encrypted with is fixed: the
 /// first eight bytes after the 1024-byte discard. A rolling window over the
-/// incoming bytes therefore finds the VC without rewinding the cipher.
+/// incoming bytes therefore finds the VC without rewinding the cipher. Reads
+/// stay one byte wide on purpose: the responder's crypto header follows the
+/// VC in the same TCP segment, and anything read past the match would be
+/// consumed from the socket and lost.
 fn find_vc(stream: &mut TcpStream, key: &[u8; 20]) -> io::Result<[u8; 8]> {
     let mut probe = Rc4::new(key);
     probe.discard(RC4_DISCARD);
