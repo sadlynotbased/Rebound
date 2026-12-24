@@ -158,7 +158,15 @@ impl Resolver {
         let mut last_error = DnsError::NoNameserver;
         for server in &self.servers {
             match self.exchange(*server, &query) {
-                Ok(response) => return check_response(id, &response),
+                Ok(response) => match check_response(id, &response) {
+                    Ok(records) => return Ok(records),
+                    // A broken answer from one server says nothing about the
+                    // next one, so keep trying.
+                    Err(
+                        error @ (DnsError::Rcode(_) | DnsError::Malformed(_) | DnsError::Truncated),
+                    ) => last_error = error,
+                    Err(error) => return Err(error),
+                },
                 Err(error) => last_error = error,
             }
         }

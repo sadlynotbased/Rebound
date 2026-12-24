@@ -279,6 +279,36 @@ fn malformed_obfuscation_falls_back_to_plaintext() {
 }
 
 #[test]
+fn misaligned_obfuscated_peers_are_not_parsed_as_plaintext() {
+    let info_hash = [0x55; 20];
+    // Pick a plaintext whose ciphertext starts with a valid compact peer.
+    let target = [127u8, 0, 0, 1, 0x1a, 0xe1];
+    let mask = obfuscation::mask(&obfuscation::key(&info_hash, None), 8 + 12);
+    let peer_mask = &mask[8..];
+    let mut plain = vec![0u8; 7];
+    for (index, byte) in target.iter().enumerate() {
+        plain[index] = byte ^ peer_mask[index];
+    }
+    // A leading `l` would be taken for a bencoded peer list.
+    if plain[0] == b'l' {
+        plain[0] ^= 1;
+    }
+    let cipher = obfuscation::obfuscate_peers(&plain, &info_hash, None, None, None, 6).unwrap();
+
+    // The ciphertext is long enough to look like one plaintext peer.
+    let mut fallback = Vec::new();
+    parse_compact_v4(&cipher, &mut fallback);
+    assert_eq!(fallback.len(), 1, "test vector must look like a peer");
+
+    let body = bencode::encode_to_vec(&Value::dict([
+        ("interval", Value::int(900)),
+        ("peers", Value::bytes(cipher)),
+    ]));
+    let response = parse_tracker_body_with(&body, Some(&info_hash)).unwrap();
+    assert!(response.peers.is_empty());
+}
+
+#[test]
 fn parses_failure_with_retry_in() {
     let body = bencode::encode_to_vec(&Value::dict([
         ("failure reason", Value::text("overloaded")),

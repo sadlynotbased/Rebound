@@ -274,7 +274,10 @@ fn parse_obfuscated_bytes(
         }
     }
     if plain.len() % entry_size != 0 {
-        return false;
+        // The mask was applied, so these are not plaintext peers; there is
+        // just nothing aligned to parse. Reporting failure would make the
+        // caller read the obfuscated bytes as peers.
+        return true;
     }
     if ipv6_only {
         parse_compact_v6(&plain, peers);

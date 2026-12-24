@@ -351,6 +351,30 @@ fn fake_server_errors_are_reported() {
 }
 
 #[test]
+fn tries_the_next_nameserver_after_a_bad_response() {
+    let corruptions: [fn(&mut Vec<u8>); 3] = [
+        |response| response[3] |= 3,    // NXDOMAIN
+        |response| response[2] |= 0x02, // truncated
+        |response| response[0] ^= 0xff, // malformed: wrong transaction id
+    ];
+    for corrupt in corruptions {
+        let bad = fake_server(1, move |query| {
+            let mut response = response_for(query, &[]);
+            corrupt(&mut response);
+            Some(response)
+        });
+        let good = fake_server(1, |query| {
+            Some(response_for(query, &[a_answer(Ipv4Addr::LOCALHOST)]))
+        });
+        let resolver = Resolver::new(vec![bad, good]);
+        assert_eq!(
+            resolver.query("tracker.test", TYPE_A).unwrap(),
+            vec![Record::A(Ipv4Addr::LOCALHOST)]
+        );
+    }
+}
+
+#[test]
 fn silent_server_times_out() {
     let server = fake_server(1, |_| None);
     let resolver = Resolver::new(vec![server]).with_timeout(Duration::from_millis(50));
