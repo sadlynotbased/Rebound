@@ -219,6 +219,105 @@ fn lookup_queries_nodes_returned_by_a_fake_node() {
 }
 
 #[test]
+fn streaming_lookup_reports_peers_as_they_arrive() {
+    let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let server_address = server.local_addr().unwrap();
+    let peer: SocketAddr = "127.0.0.1:51413".parse().unwrap();
+
+    let server_thread = thread::spawn(move || {
+        let mut buffer = [0u8; 4096];
+        let (size, from) = server.recv_from(&mut buffer).unwrap();
+        let query = bencode::decode(&buffer[..size]).unwrap();
+        assert_eq!(query.get("q").and_then(Value::as_str), Some("get_peers"));
+        let transaction = query.get("t").unwrap().as_bytes().unwrap().to_vec();
+        let mut peer_bytes = match peer {
+            SocketAddr::V4(address) => address.ip().octets().to_vec(),
+            SocketAddr::V6(_) => unreachable!(),
+        };
+        peer_bytes.extend_from_slice(&peer.port().to_be_bytes());
+        let response = Value::dict([
+            ("t", Value::bytes(transaction)),
+            ("y", Value::text("r")),
+            (
+                "r",
+                Value::dict([
+                    ("id", Value::bytes(vec![7u8; 20])),
+                    ("token", Value::text("tok")),
+                    ("values", Value::list(vec![Value::bytes(peer_bytes)])),
+                ]),
+            ),
+        ]);
+        server
+            .send_to(&bencode::encode_to_vec(&response), from)
+            .unwrap();
+        // The lookup goes on to more rounds; never answer them.
+    });
+
+    let config = Config {
+        bootstrap: vec![server_address.to_string()],
+        timeout: Duration::from_millis(500),
+        announce_port: 0,
+        scrape: false,
+        external_ip: None,
+    };
+    let mut streamed: Vec<Vec<SocketAddr>> = Vec::new();
+    let lookup = find_peers_streaming(&[5u8; 20], &config, &mut |batch| {
+        streamed.push(batch.to_vec())
+    })
+    .unwrap();
+    // The peer was handed over while the lookup was still running, not only
+    // once it finished.
+    assert!(streamed.iter().any(|batch| batch.contains(&peer)));
+    assert_eq!(lookup.peers, vec![peer]);
+    server_thread.join().unwrap();
+}
+
+#[test]
+fn find_peers_is_the_non_streaming_case() {
+    let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let server_address = server.local_addr().unwrap();
+    let peer: SocketAddr = "127.0.0.1:51413".parse().unwrap();
+
+    let server_thread = thread::spawn(move || {
+        let mut buffer = [0u8; 4096];
+        let (size, from) = server.recv_from(&mut buffer).unwrap();
+        let query = bencode::decode(&buffer[..size]).unwrap();
+        let transaction = query.get("t").unwrap().as_bytes().unwrap().to_vec();
+        let mut peer_bytes = match peer {
+            SocketAddr::V4(address) => address.ip().octets().to_vec(),
+            SocketAddr::V6(_) => unreachable!(),
+        };
+        peer_bytes.extend_from_slice(&peer.port().to_be_bytes());
+        let response = Value::dict([
+            ("t", Value::bytes(transaction)),
+            ("y", Value::text("r")),
+            (
+                "r",
+                Value::dict([
+                    ("id", Value::bytes(vec![7u8; 20])),
+                    ("values", Value::list(vec![Value::bytes(peer_bytes)])),
+                ]),
+            ),
+        ]);
+        server
+            .send_to(&bencode::encode_to_vec(&response), from)
+            .unwrap();
+    });
+
+    let config = Config {
+        bootstrap: vec![server_address.to_string()],
+        timeout: Duration::from_millis(500),
+        announce_port: 0,
+        scrape: false,
+        external_ip: None,
+    };
+    // The plain lookup still works on top of the streaming implementation.
+    let lookup = find_peers(&[3u8; 20], &config).unwrap();
+    assert_eq!(lookup.peers, vec![peer]);
+    server_thread.join().unwrap();
+}
+
+#[test]
 fn does_not_announce_to_read_only_nodes() {
     let server = UdpSocket::bind("127.0.0.1:0").unwrap();
     server
