@@ -428,127 +428,153 @@ pub(super) fn run_source(
     };
     let discovery = Discovery::for_torrent(known_private, options.enable_dht, options.enable_lsd);
 
-    // Run the DHT lookup concurrently with tracker announces.
-    let dht_handle = if discovery.dht {
-        let announce_port = if options.listen { options.port } else { 0 };
-        Some(thread::spawn(move || {
-            let config = dht::Config {
-                announce_port,
-                ..dht::Config::default()
-            };
-            dht::find_peers(&info_hash, &config)
-        }))
-    } else {
-        None
-    };
-
-    let lsd_handle = if discovery.lsd {
-        let port = options.port;
-        Some(thread::spawn(move || discover_lsd(info_hash, port)))
-    } else {
-        None
-    };
-
-    // Zeroconf (BEP 26) and local tracker discovery (BEP 22) share the LSD
-    // switch and one worker: both bind mDNS port 5353, so they run one after
-    // the other instead of fighting over the socket.
-    let lan_handle = if discovery.lsd {
-        let port = options.port;
-        Some(thread::spawn(move || discover_lan(info_hash, port)))
-    } else {
-        None
-    };
-
-    // Local trackers found below are appended to this list, so they also see
-    // peer refreshes and partial-seed announces, not just one initial request.
-    let mut tracker_list: Vec<String> = trackers.to_vec();
-    if !tracker_list.is_empty() {
-        eprintln!("announcing to {} tracker(s)...", tracker_list.len());
+    // Peer discovery streams into one channel; a forwarder hands each new
+    // address to the metadata fetcher (and later the download pool) the moment
+    // it arrives, so connecting starts while the DHT lookup is still running.
+    let (peer_tx, peer_rx) = mpsc::channel::<SocketAddr>();
+    // Held until `run_source` returns so discovery keeps feeding the pool for
+    // as long as the download runs (and seeding, when asked for).
+    let _keepalive = peer_tx.clone();
+    let router = Arc::new(PeerRouter::new());
+    {
+        let router = Arc::clone(&router);
+        thread::spawn(move || {
+            for address in peer_rx {
+                router.route(address);
+            }
+            router.channel_closed();
+        });
     }
+
+    // Local trackers found by the LAN worker are appended to this list, so
+    // they also see peer refreshes and partial-seed announces.
+    let mut tracker_list: Vec<String> = trackers.to_vec();
+    let (lan_trackers_tx, lan_trackers_rx) = mpsc::channel::<Vec<String>>();
     // Report the real number of bytes left to the tracker. A magnet does not
     // know the torrent size yet, so it starts at zero and refreshes later.
     let initial_left = initial_left(info_dict.as_deref());
-    let mut peer_set: BTreeSet<SocketAddr> = announce_all(
-        &tracker_list,
-        &info_hash,
-        &peer_id,
-        options.port,
-        initial_left,
-    )
-    .into_iter()
-    .collect();
 
-    if let Some(handle) = dht_handle {
-        eprintln!("looking up peers in the DHT...");
-        match handle.join() {
-            Ok(Ok(lookup)) => {
-                eprintln!("  dht: {} peer(s)", lookup.peers.len());
-                peer_set.extend(lookup.peers);
+    // The DHT lookup streams peers as responses arrive, then announces. A
+    // transient miss (a swarm that starts empty) is retried before giving up.
+    if discovery.dht {
+        let announce_port = if options.listen { options.port } else { 0 };
+        let sender = peer_tx.clone();
+        let router = Arc::clone(&router);
+        thread::spawn(move || {
+            let _guard = DiscoveryGuard::new(&router);
+            eprintln!("looking up peers in the DHT...");
+            let mut attempts = 0;
+            loop {
+                attempts += 1;
+                let config = dht::Config {
+                    announce_port,
+                    ..dht::Config::default()
+                };
+                let mut found_any = false;
+                let mut debug_first = debug_enabled();
+                let lookup_started = Instant::now();
+                let result = dht::find_peers_streaming(&info_hash, &config, &mut |batch| {
+                    for address in batch {
+                        found_any = true;
+                        let _ = sender.send(*address);
+                    }
+                    if debug_first {
+                        eprintln!(
+                            "  reb debug: dht batch of {} at +{:.3} s",
+                            batch.len(),
+                            lookup_started.elapsed().as_secs_f64()
+                        );
+                        debug_first = false;
+                    }
+                });
+                match result {
+                    Ok(lookup) => eprintln!("  dht: {} peer(s)", lookup.peers.len()),
+                    Err(error) => eprintln!("  dht: {error}"),
+                }
+                if found_any || attempts >= 3 {
+                    break;
+                }
+                eprintln!("  no peers yet; retrying the DHT ({attempts}/2)...");
             }
-            Ok(Err(error)) => eprintln!("  dht: {error}"),
-            Err(_) => eprintln!("  dht: lookup thread panicked"),
-        }
+        });
     }
 
-    if let Some(handle) = lsd_handle {
-        if let Ok(found) = handle.join() {
-            if !found.is_empty() {
-                eprintln!("  lsd: {} peer(s)", found.len());
-                peer_set.extend(found);
+    if discovery.lsd {
+        let port = options.port;
+        let sender = peer_tx.clone();
+        let router = Arc::clone(&router);
+        thread::spawn(move || {
+            let _guard = DiscoveryGuard::new(&router);
+            for address in discover_lsd(info_hash, port) {
+                let _ = sender.send(address);
             }
-        }
+        });
     }
 
-    if let Some(handle) = lan_handle {
-        if let Ok(lan) = handle.join() {
-            if !lan.peers.is_empty() {
-                eprintln!("  zeroconf: {} peer(s)", lan.peers.len());
-                peer_set.extend(lan.peers);
+    // Zeroconf (BEP 26) and local tracker discovery (BEP 22) share the LSD
+    // switch and one worker: both bind mDNS port 5353, so they run one after
+    // the other instead of fighting over the socket. New local trackers are
+    // announced right away so their swarm joins ours.
+    if discovery.lsd {
+        let sender = peer_tx.clone();
+        let router = Arc::clone(&router);
+        let trackers = tracker_list.clone();
+        let fresh_tx = lan_trackers_tx.clone();
+        let port = options.port;
+        let left = initial_left;
+        thread::spawn(move || {
+            let _guard = DiscoveryGuard::new(&router);
+            let lan = discover_lan(info_hash, port);
+            for address in lan.peers {
+                let _ = sender.send(address);
             }
-            // Announce to new local trackers so their swarm joins ours.
             let fresh: Vec<String> = lan
                 .trackers
                 .into_iter()
-                .filter(|url| !tracker_list.contains(url))
+                .filter(|url| !trackers.contains(url))
                 .collect();
             if !fresh.is_empty() {
                 eprintln!("  local tracker: {}", fresh.join(", "));
-                peer_set.extend(announce_all(
-                    &fresh,
-                    &info_hash,
-                    &peer_id,
-                    options.port,
-                    initial_left,
-                ));
-                tracker_list.extend(fresh);
+                for address in announce_all(&fresh, &info_hash, &peer_id, port, left) {
+                    let _ = sender.send(address);
+                }
             }
+            let _ = fresh_tx.send(fresh);
+        });
+    }
+
+    // A magnet announces from a worker thread so metadata fetching starts on
+    // the first peer found, whichever source delivers it. A `.torrent` source
+    // announces up front as before: the tracker list is needed for refreshes
+    // anyway and its peers seed the pool before the download begins.
+    let announce_in_background = info_dict.is_none();
+    if announce_in_background && !tracker_list.is_empty() {
+        eprintln!("announcing to {} tracker(s)...", tracker_list.len());
+        let sender = peer_tx.clone();
+        let router = Arc::clone(&router);
+        let trackers = tracker_list.clone();
+        let port = options.port;
+        thread::spawn(move || {
+            let _guard = DiscoveryGuard::new(&router);
+            for address in announce_all(&trackers, &info_hash, &peer_id, port, 0) {
+                let _ = sender.send(address);
+            }
+        });
+    } else if !tracker_list.is_empty() {
+        eprintln!("announcing to {} tracker(s)...", tracker_list.len());
+        for address in announce_all(
+            &tracker_list,
+            &info_hash,
+            &peer_id,
+            options.port,
+            initial_left,
+        ) {
+            router.route(address);
         }
     }
 
-    // A transient DHT miss should not fail the download: retry before giving up.
-    let mut attempts = 0;
-    while peer_set.is_empty() && discovery.dht && attempts < 2 {
-        attempts += 1;
-        eprintln!("  no peers yet; retrying the DHT ({attempts}/2)...");
-        let config = dht::Config {
-            announce_port: if options.listen { options.port } else { 0 },
-            ..dht::Config::default()
-        };
-        match dht::find_peers(&info_hash, &config) {
-            Ok(lookup) => {
-                eprintln!("  dht: {} peer(s)", lookup.peers.len());
-                peer_set.extend(lookup.peers);
-            }
-            Err(error) => eprintln!("  dht: {error}"),
-        }
-    }
-
-    let peers: Vec<SocketAddr> = peer_set.into_iter().collect();
-    if peers.is_empty() && web_seeds.is_empty() && http_seeds.is_empty() {
-        return Err(DownloadError::NoPeers);
-    }
-    eprintln!("{} peer(s) available", peers.len());
-
+    // A magnet fetches metadata from whichever peers arrive first; a torrent
+    // file already carries it.
     let metadata_bytes = match info_dict {
         Some(info) => {
             eprintln!("using metadata from the torrent file");
@@ -557,14 +583,25 @@ pub(super) fn run_source(
         None => {
             eprintln!("fetching metadata...");
             let metadata_started = Instant::now();
-            let metadata = fetch_metadata(
-                &peers,
+            let fetched = fetch_metadata(
+                &router,
                 &info_hash,
                 info_hash_v2.as_ref(),
                 &peer_id,
                 options.timeout,
                 peer_limit,
-            )?;
+            );
+            // Nothing was ever discovered and there is no other source: the
+            // download cannot start, and `NoPeers` says why more precisely
+            // than a metadata error.
+            if fetched.is_err()
+                && router.is_empty()
+                && web_seeds.is_empty()
+                && http_seeds.is_empty()
+            {
+                return Err(DownloadError::NoPeers);
+            }
+            let metadata = fetched?;
             eprintln!(
                 "  metadata in {:.1} s",
                 metadata_started.elapsed().as_secs_f64()
@@ -628,14 +665,30 @@ pub(super) fn run_source(
         output.display()
     );
 
+    // Local trackers discovered while metadata was being fetched join the
+    // list, so the download refreshes them too (BEP 22).
+    while let Ok(fresh) = lan_trackers_rx.try_recv() {
+        tracker_list.extend(fresh);
+    }
+    // Peers keep arriving while the download runs; this is how many the
+    // discovery sources have produced so far.
+    eprintln!("{} peer(s) available", router.discovered());
+
     let existed = output.exists();
     let storage = Storage::create_with_selection(&output, &info, selection.as_ref())?;
+
+    // Every discovered address flows into the pool: the ones queued while
+    // metadata was being fetched now, and everything found later directly
+    // from the router. The download keeps connecting while later DHT rounds
+    // are still running.
+    let pool = Arc::new(PeerPool::new(&[], options.retry_base));
+    router.attach_pool(Arc::clone(&pool));
     // BEP 19 web seeds work for multi-file torrents too, one URL per file or a
     // root folder per mirror. Hoffman-style http seeds (BEP 17) request pieces
     // by index over the whole concatenated stream, so they need no file mapping
     // and work for multi-file torrents as well.
     download_pieces(
-        &peers,
+        &[],
         &info,
         merkle_root,
         &info_hash,
@@ -648,6 +701,7 @@ pub(super) fn run_source(
         peer_limit,
         v2,
         options,
+        Some(pool),
     )?;
     eprintln!(
         "done: {} ({:.1} s total)",
@@ -707,12 +761,15 @@ pub(super) fn announce_all(
     peers.into_iter().collect()
 }
 
-/// Fetch metadata from many peers at once; the first success wins.
+/// Fetch metadata from peers as discovery finds them; the first success wins.
 ///
-/// When the full BEP 52 hash is known the metadata is verified with SHA-256,
-/// and pure v2 torrents also connect with the v2 handshake.
+/// Workers pull addresses from `router` — which the discovery threads keep
+/// feeding — instead of working through a fixed list, so fetching starts on
+/// the first peer found rather than after the whole lookup. When the full
+/// BEP 52 hash is known the metadata is verified with SHA-256, and pure v2
+/// torrents also connect with the v2 handshake.
 pub(super) fn fetch_metadata(
-    peers: &[SocketAddr],
+    router: &Arc<PeerRouter>,
     info_hash: &[u8; 20],
     info_hash_v2: Option<&[u8; 32]>,
     peer_id: &[u8; 20],
@@ -721,27 +778,38 @@ pub(super) fn fetch_metadata(
 ) -> Result<Vec<u8>, DownloadError> {
     use std::sync::mpsc;
 
-    let queue = Arc::new(Mutex::new(VecDeque::from(peers.to_vec())));
+    // Workers run on their own threads, so they share the router by value.
+    let router = Arc::clone(router);
     let stop = Arc::new(AtomicBool::new(false));
     let connected = Arc::new(AtomicUsize::new(0));
     let extension = Arc::new(AtomicUsize::new(0));
+    let active = Arc::new(AtomicUsize::new(0));
     let failures = Arc::new(Mutex::new(
         std::collections::BTreeMap::<String, usize>::new(),
     ));
     let (sender, receiver) = mpsc::channel();
     let worker_timeout = Duration::from_secs(8);
-    let workers = peers.len().min(worker_limit.max(1)).max(1);
+    let workers = worker_limit.max(1);
     let info_hash_v2 = info_hash_v2.copied();
+    // The address stream pauses between DHT rounds, so workers poll instead
+    // of treating an empty queue as the end.
+    let poll = Duration::from_millis(250);
+    let debug = debug_enabled();
+    let fetch_started = Instant::now();
+    let connect_failed = Arc::new(Mutex::new(0usize));
 
     for _ in 0..workers {
-        let queue = Arc::clone(&queue);
         let stop = Arc::clone(&stop);
         let connected = Arc::clone(&connected);
         let extension = Arc::clone(&extension);
+        let active = Arc::clone(&active);
         let failures = Arc::clone(&failures);
         let sender = sender.clone();
+        let router = Arc::clone(&router);
+        let connect_failed = Arc::clone(&connect_failed);
         let info_hash = *info_hash;
         let peer_id = *peer_id;
+        active.fetch_add(1, Ordering::Relaxed);
         thread::spawn(move || {
             let record = |message: &str| {
                 *failures
@@ -754,8 +822,11 @@ pub(super) fn fetch_metadata(
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
-                let Some(address) = queue.lock().unwrap().pop_front() else {
-                    break;
+                let Some(address) = router.take(poll) else {
+                    if router.finished() {
+                        break;
+                    }
+                    continue;
                 };
                 let connection = match info_hash_v2 {
                     Some(hash) if is_v2_only(&info_hash, Some(&hash)) => {
@@ -766,10 +837,27 @@ pub(super) fn fetch_metadata(
                     }
                 };
                 let Ok((mut stream, handshake)) = connection else {
+                    if debug {
+                        let mut failed = connect_failed.lock().unwrap();
+                        *failed += 1;
+                        if connected.load(Ordering::Relaxed) == 0 && *failed == 1 {
+                            eprintln!(
+                                "  reb debug: first connect failed at +{:.3} s",
+                                fetch_started.elapsed().as_secs_f64()
+                            );
+                        }
+                    }
                     record("connect failed");
                     continue;
                 };
                 connected.fetch_add(1, Ordering::Relaxed);
+                if debug && connected.load(Ordering::Relaxed) == 1 {
+                    eprintln!(
+                        "  reb debug: first peer connected at +{:.3} s ({} failed before)",
+                        fetch_started.elapsed().as_secs_f64(),
+                        connect_failed.lock().unwrap()
+                    );
+                }
                 if !peer::supports_extension(&handshake.reserved) {
                     record("peer has no extension support");
                     continue;
@@ -781,6 +869,14 @@ pub(super) fn fetch_metadata(
                 };
                 match fetched {
                     Ok(metadata) => {
+                        if debug {
+                            eprintln!(
+                                "  reb debug: metadata from {address} at +{:.3} s \
+                                 ({} peer(s) connected so far)",
+                                fetch_started.elapsed().as_secs_f64(),
+                                connected.load(Ordering::Relaxed)
+                            );
+                        }
                         let _ = sender.send(metadata);
                         stop.store(true, Ordering::Relaxed);
                         break;
@@ -788,17 +884,30 @@ pub(super) fn fetch_metadata(
                     Err(error) => record(&error.to_string()),
                 }
             }
+            active.fetch_sub(1, Ordering::Relaxed);
         });
     }
     drop(sender);
 
     let deadline = Instant::now() + timeout.min(Duration::from_secs(90));
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    let metadata = if remaining.is_zero() {
-        None
-    } else {
-        receiver.recv_timeout(remaining).ok()
-    };
+    let mut metadata = None;
+    while Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let slice = remaining.min(Duration::from_millis(200));
+        match receiver.recv_timeout(slice) {
+            Ok(bytes) => {
+                metadata = Some(bytes);
+                break;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // Every worker gave up: discovery is over and nothing worked.
+                if active.load(Ordering::Relaxed) == 0 {
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
     stop.store(true, Ordering::Relaxed);
     if metadata.is_none() {
         for (message, count) in failures.lock().unwrap().iter() {

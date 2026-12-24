@@ -97,6 +97,7 @@ pub(super) fn download_pieces(
     peer_limit: usize,
     v2: Option<Bep52>,
     options: &Options,
+    pool: Option<Arc<PeerPool>>,
 ) -> Result<(), DownloadError> {
     let num_pieces = info.piece_count();
     let has_piece_hashes = info.has_piece_hashes();
@@ -284,7 +285,9 @@ pub(super) fn download_pieces(
         }
     }
 
-    let pool = Arc::new(PeerPool::new(peers, options.retry_base));
+    // Callers that stream peers in while the download runs hand in their
+    // pool; otherwise the given address list is all we have.
+    let pool = pool.unwrap_or_else(|| Arc::new(PeerPool::new(peers, options.retry_base)));
     let choke = Arc::new(ChokeManager::new());
     let duplicates = Arc::new(DuplicateGuard::new());
     let mut web_handles = Vec::new();
@@ -462,6 +465,7 @@ mod selection_tests {
             1,
             None,
             &options,
+            None,
         );
         assert!(matches!(result, Err(DownloadError::Metadata(_))));
         std::fs::remove_dir_all(directory).unwrap();

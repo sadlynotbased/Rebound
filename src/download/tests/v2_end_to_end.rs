@@ -146,8 +146,10 @@ fn end_to_end_v2_metadata_exchange_resume_and_download() {
         }
     });
 
+    let router = Arc::new(PeerRouter::new());
+    router.route(address);
     let metadata_bytes = fetch_metadata(
-        &[address],
+        &router,
         &truncated,
         Some(&full),
         &[b'C'; 20],
@@ -198,6 +200,7 @@ fn end_to_end_v2_metadata_exchange_resume_and_download() {
         4,
         Some(bep),
         &options,
+        None,
     )
     .unwrap();
 
