@@ -86,6 +86,23 @@ fn rejects_v2_piece_lengths_below_16k_or_not_a_power_of_two() {
 }
 
 #[test]
+fn rejects_v2_piece_lengths_above_the_cap() {
+    let over = MAX_PIECE_LENGTH * 2;
+    let encoded = bencode::encode_to_vec(&v2_info(
+        vec![("a.bin", v2_file(10, Some([1u8; 32])))],
+        over,
+    ));
+    assert!(matches!(
+        parse_info(&encoded),
+        Err(MetadataError::Inconsistent(_))
+    ));
+    assert!(matches!(
+        parse_info_v2(&encoded),
+        Err(MetadataError::Inconsistent(_))
+    ));
+}
+
+#[test]
 fn parses_nested_v2_file_tree() {
     let root = [0x33u8; 32];
     let info = Value::dict([
@@ -186,9 +203,9 @@ fn rejects_future_meta_versions() {
 
 #[test]
 fn v2_info_keeps_piece_layers_for_known_roots() {
-    let root = [0x44u8; 32];
-    let other = [0x55u8; 32];
     let leaves = vec![[1u8; 32], [2u8; 32]];
+    let root = merkle_root_v2(&leaves);
+    let other = [0x55u8; 32];
     let encoded =
         bencode::encode_to_vec(&v2_info(vec![("a.bin", v2_file(32768, Some(root)))], 16384));
     let mut layers = BTreeMap::new();
@@ -199,4 +216,34 @@ fn v2_info_keeps_piece_layers_for_known_roots() {
         .unwrap();
     assert_eq!(v2.piece_layers.get(&root), Some(&leaves));
     assert!(!v2.piece_layers.contains_key(&other));
+}
+
+#[test]
+fn v2_info_drops_piece_layers_that_do_not_fold_to_the_root() {
+    let root = [0x44u8; 32];
+    let leaves = vec![[1u8; 32], [2u8; 32]];
+    assert_ne!(merkle_root_v2(&leaves), root);
+    let encoded =
+        bencode::encode_to_vec(&v2_info(vec![("a.bin", v2_file(32768, Some(root)))], 16384));
+    let mut layers = BTreeMap::new();
+    layers.insert(root, leaves);
+    let v2 = parse_info_v2_with_layers(&encoded, Some(&layers))
+        .unwrap()
+        .unwrap();
+    assert!(v2.piece_layers.is_empty());
+}
+
+#[test]
+fn v2_info_drops_piece_layers_with_the_wrong_length() {
+    let leaves = vec![[1u8; 32], [2u8; 32]];
+    let root = merkle_root_v2(&leaves);
+    // The file is one piece long, but the layer has two hashes.
+    let encoded =
+        bencode::encode_to_vec(&v2_info(vec![("a.bin", v2_file(16384, Some(root)))], 16384));
+    let mut layers = BTreeMap::new();
+    layers.insert(root, leaves);
+    let v2 = parse_info_v2_with_layers(&encoded, Some(&layers))
+        .unwrap()
+        .unwrap();
+    assert!(v2.piece_layers.is_empty());
 }

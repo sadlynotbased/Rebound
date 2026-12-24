@@ -1,10 +1,23 @@
 //! Info dictionary parsing for BEP 3, BEP 30 and BEP 52 torrents.
 
-use super::merkle::merkle_root;
+use super::merkle::{merkle_root, merkle_root_v2};
 use super::types::{FileEntry, MetadataError, TorrentInfo, V2FileEntry, V2Info};
 use crate::bencode::{self, Value};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// Largest piece length accepted from untrusted metadata (16 MiB).
+///
+/// A piece buffer is allocated per piece in flight, so a bogus multi-gigabyte
+/// `piece length` would otherwise be an immediate out-of-memory.
+pub const MAX_PIECE_LENGTH: u64 = 16 * 1024 * 1024;
+
+/// Largest piece count accepted from untrusted metadata.
+///
+/// Every piece gets a bitfield bit, an availability counter and possibly a
+/// Merkle mapping entry, so an absurd count from a tiny info dictionary must
+/// be rejected before those are allocated.
+pub const MAX_PIECE_COUNT: u64 = 1 << 20;
 
 /// Parse a bencoded info dictionary.
 pub fn parse_info(info: &[u8]) -> Result<TorrentInfo, MetadataError> {
@@ -40,6 +53,7 @@ pub fn parse_info_with_leaves(
         .and_then(Value::as_int)
         .filter(|length| *length > 0)
         .ok_or(MetadataError::Missing("piece length"))? as u64;
+    check_piece_length(piece_length)?;
     if v2 {
         check_v2_piece_length(piece_length)?;
     }
@@ -117,6 +131,9 @@ pub fn parse_info_with_leaves(
         .try_fold(0u64, |sum, file| sum.checked_add(file.length))
         .ok_or(MetadataError::Inconsistent("total length overflows"))?;
     let piece_count = total_length.div_ceil(piece_length);
+    if piece_count > MAX_PIECE_COUNT {
+        return Err(MetadataError::Inconsistent("piece count is too large"));
+    }
     let pieces = if v1 {
         let pieces_bytes = value
             .get("pieces")
@@ -218,18 +235,41 @@ pub fn parse_info_v2_with_layers(
         return Ok(None);
     }
     check_meta_version(&value)?;
-    if let Some(piece_length) = value.get("piece length").and_then(Value::as_int) {
-        check_v2_piece_length(piece_length as u64)?;
+    let piece_length = value
+        .get("piece length")
+        .and_then(Value::as_int)
+        .map(|length| length as u64);
+    if let Some(piece_length) = piece_length {
+        check_piece_length(piece_length)?;
+        check_v2_piece_length(piece_length)?;
     }
     let files = file_tree_files(&value)?;
     let mut piece_layers = BTreeMap::new();
     if let Some(layers) = layers {
         for file in &files {
-            if let Some(root) = file.pieces_root {
-                if let Some(hashes) = layers.get(&root) {
-                    piece_layers.insert(root, hashes.clone());
+            let Some(root) = file.pieces_root else {
+                continue;
+            };
+            let Some(hashes) = layers.get(&root) else {
+                continue;
+            };
+            // A layer is only trusted when it has one hash per file piece and
+            // actually folds to the file's pieces root. A wrong or truncated
+            // layer is dropped, so pieces fall back to the hash-exchange or
+            // final root check instead of being accepted against bad hashes.
+            // The length cap bounds the tree allocation in `merkle_root_v2`.
+            if hashes.len() as u64 > MAX_PIECE_COUNT {
+                continue;
+            }
+            if let Some(piece_length) = piece_length {
+                if hashes.len() as u64 != file.length.div_ceil(piece_length) {
+                    continue;
                 }
             }
+            if merkle_root_v2(hashes) != root {
+                continue;
+            }
+            piece_layers.insert(root, hashes.clone());
         }
     }
     Ok(Some(V2Info {
@@ -242,6 +282,16 @@ pub fn parse_info_v2_with_layers(
 /// Whether an info dictionary declares the v2 format.
 fn is_v2(value: &Value) -> bool {
     value.get("meta version").and_then(Value::as_int) == Some(2) || value.get("file tree").is_some()
+}
+
+/// Reject piece lengths outside the range this client can handle safely.
+fn check_piece_length(piece_length: u64) -> Result<(), MetadataError> {
+    if piece_length == 0 || piece_length > MAX_PIECE_LENGTH {
+        return Err(MetadataError::Inconsistent(
+            "piece length is out of the supported range",
+        ));
+    }
+    Ok(())
 }
 
 /// BEP 52 requires the piece length to be a power of two of at least 16 KiB.
@@ -410,4 +460,17 @@ fn is_safe_component(component: &str) -> bool {
         && !component.contains('/')
         && !component.contains('\\')
         && !component.contains('\0')
+        && !has_platform_prefix(component)
+}
+
+/// Whether a component is parsed as a drive/UNC prefix or a root directory.
+///
+/// On Windows `C:evil` is `Prefix("C:")` followed by a normal component, so
+/// pushing it onto a path would discard the output root. On Unix the same
+/// text is an ordinary file name and stays allowed.
+fn has_platform_prefix(component: &str) -> bool {
+    matches!(
+        Path::new(component).components().next(),
+        Some(std::path::Component::Prefix(_) | std::path::Component::RootDir)
+    )
 }

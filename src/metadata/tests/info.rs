@@ -109,6 +109,40 @@ fn rejects_unsafe_paths() {
     ));
 }
 
+/// A one-file multi-file torrent whose path component is `component`.
+fn info_with_component(component: &str) -> Value {
+    Value::dict([
+        ("name", Value::text("folder")),
+        ("piece length", Value::int(16)),
+        ("pieces", Value::bytes(vec![0u8; 20])),
+        (
+            "files",
+            Value::list(vec![Value::dict([
+                ("length", Value::int(16)),
+                ("path", Value::list(vec![Value::text(component)])),
+            ])]),
+        ),
+    ])
+}
+
+#[cfg(unix)]
+#[test]
+fn a_colon_in_a_path_component_stays_allowed_on_unix() {
+    // On Unix `C:evil` is an ordinary file name, not a drive prefix.
+    let info = parse_info(&bencode::encode_to_vec(&info_with_component("C:evil"))).unwrap();
+    assert_eq!(info.files[0].path, PathBuf::from("C:evil"));
+}
+
+#[cfg(windows)]
+#[test]
+fn a_drive_prefix_in_a_path_component_is_rejected_on_windows() {
+    // On Windows `C:evil` parses as Prefix("C:") and would escape the root.
+    assert!(matches!(
+        parse_info(&bencode::encode_to_vec(&info_with_component("C:evil"))),
+        Err(MetadataError::UnsafePath(_))
+    ));
+}
+
 #[test]
 fn rejects_a_total_length_overflow() {
     let huge = Value::dict([
@@ -125,6 +159,20 @@ fn rejects_a_total_length_overflow() {
         parse_info(&bencode::encode_to_vec(&value)),
         Err(MetadataError::Inconsistent(_))
     ));
+}
+
+#[test]
+fn rejects_a_piece_length_above_the_cap_before_allocating() {
+    let piece_length = MAX_PIECE_LENGTH + 1;
+    // One piece covering the whole length: without the cap this parses fine.
+    let encoded = bencode::encode_to_vec(&info_dict(piece_length, piece_length, 1));
+    assert!(matches!(
+        parse_info(&encoded),
+        Err(MetadataError::Inconsistent(_))
+    ));
+    // The largest accepted piece length still parses.
+    let encoded = bencode::encode_to_vec(&info_dict(MAX_PIECE_LENGTH, MAX_PIECE_LENGTH, 1));
+    assert!(parse_info(&encoded).is_ok());
 }
 
 #[test]

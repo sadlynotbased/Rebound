@@ -105,9 +105,19 @@ pub(super) fn safe_default_name(name: &str, info_hash: &[u8; 20]) -> String {
         })
         .collect();
     let trimmed = cleaned.trim();
-    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+    // A Windows drive/UNC prefix (like `C:evil`) would make the joined output
+    // path escape its root, so fall back to the info hash instead.
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." || has_platform_prefix(trimmed) {
         util::hex_encode(info_hash)
     } else {
         trimmed.to_string()
     }
+}
+
+/// Whether `text` parses as a drive/UNC prefix or a root directory.
+fn has_platform_prefix(text: &str) -> bool {
+    matches!(
+        Path::new(text).components().next(),
+        Some(std::path::Component::Prefix(_) | std::path::Component::RootDir)
+    )
 }

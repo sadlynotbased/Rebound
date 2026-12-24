@@ -9,6 +9,20 @@ fn default_names_are_sanitized() {
     assert_eq!(safe_default_name("  ", &hash), util::hex_encode(&hash));
 }
 
+#[cfg(unix)]
+#[test]
+fn a_colon_is_kept_in_the_default_name_on_unix() {
+    // Only Windows treats `C:evil` as a drive prefix.
+    assert_eq!(safe_default_name("C:evil", &[0xab; 20]), "C:evil");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_drive_prefix_falls_back_to_the_info_hash_on_windows() {
+    let hash = [0xab; 20];
+    assert_eq!(safe_default_name("C:evil", &hash), util::hex_encode(&hash));
+}
+
 #[test]
 fn speed_meter_uses_a_sliding_window() {
     let start = Instant::now();
