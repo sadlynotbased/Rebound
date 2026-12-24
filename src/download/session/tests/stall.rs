@@ -167,6 +167,52 @@ fn a_job_that_still_makes_progress_is_kept() {
 }
 
 #[test]
+fn a_job_for_a_piece_completed_elsewhere_is_dropped_without_waiting() {
+    // A connection whose peer stopped sending never sees the block that
+    // would trigger the `have` check, so its whole request window stays
+    // hostage (up to PEER_WINDOW blocks) even though the piece is already
+    // ours. drop_stale_jobs frees such a job right away.
+    let (shared, directory) = shared_for_download();
+    let (mut stream, mut peer) = stream_pair();
+    peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    // Complete piece 4 behind the connection's back; the job itself is
+    // perfectly fresh, so only the completed-elsewhere check can drop it.
+    let data = vec![0u8; wire::BLOCK_SIZE as usize];
+    shared.complete_piece(4, &data).unwrap();
+    let mut jobs = vec![stalled_job(4, 2, Duration::ZERO)];
+    let mut in_flight = 2;
+    let mut skip = BTreeMap::new();
+
+    drop_stale_jobs(
+        &mut stream,
+        &shared,
+        "127.0.0.1:9".parse().unwrap(),
+        &mut jobs,
+        &mut in_flight,
+        &mut skip,
+        STALE_JOB,
+    )
+    .unwrap();
+
+    assert!(jobs.is_empty());
+    assert_eq!(in_flight, 0);
+    // The kept piece is not requeued and not skipped.
+    assert!(shared.queue.lock().unwrap().is_empty());
+    assert!(skip.is_empty());
+    // The outstanding requests were cancelled (BEP 3).
+    for block in 0..2u32 {
+        match wire::read_message(&mut peer).unwrap().unwrap() {
+            wire::Message::Cancel { index, begin, .. } => {
+                assert_eq!(index, 4);
+                assert_eq!(begin, block * wire::BLOCK_SIZE);
+            }
+            other => panic!("expected a cancel, got {other:?}"),
+        }
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn a_reclaimed_piece_leaves_the_claim_tracker_stale() {
     // The requeued piece is not completed, so its claim entry keeps its old
     // timestamp and idle peers may duplicate it (endgame recovery).
@@ -175,7 +221,14 @@ fn a_reclaimed_piece_leaves_the_claim_tracker_stale() {
     let at = Instant::now()
         .checked_sub(STALE_PIECE + Duration::from_secs(1))
         .unwrap_or_else(Instant::now);
-    shared.claimed.lock().unwrap().insert(0, at);
+    shared.claimed.lock().unwrap().insert(
+        0,
+        ClaimTrack {
+            last_block: at,
+            window: at,
+            blocks: 0,
+        },
+    );
     let mut jobs = vec![stalled_job(0, 1, STALE_JOB + Duration::from_secs(1))];
     let mut in_flight = 1;
     let mut skip = BTreeMap::new();
@@ -191,9 +244,9 @@ fn a_reclaimed_piece_leaves_the_claim_tracker_stale() {
     )
     .unwrap();
 
-    let (piece, at) = shared.stale_claims().remove(0);
+    let (piece, track) = shared.stale_claims().remove(0);
     assert_eq!(piece, 0);
-    assert!(at.elapsed() > STALE_PIECE);
+    assert!(track.last_block.elapsed() > STALE_PIECE);
     std::fs::remove_dir_all(directory).unwrap();
 }
 

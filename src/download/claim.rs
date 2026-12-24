@@ -15,6 +15,35 @@ pub(super) enum Claim {
 /// over different stale pieces instead of stacking on one.
 pub(super) const STALE_PIECE: Duration = Duration::from_secs(5);
 
+/// Length of the progress-rate window for a claimed piece.
+///
+/// A holder that trickles blocks keeps its plain staleness timestamp fresh
+/// while delivering almost nothing, which is how the end of a download
+/// crawls: the piece stays claimed, the queue stays empty and every idle
+/// connection sits blocked from helping. A piece is stale for duplication
+/// when it delivered fewer than [`CLAIM_RATE_MIN_BLOCKS`] within this window.
+pub(super) const CLAIM_RATE_WINDOW: Duration = Duration::from_secs(2);
+
+/// Blocks a claimed piece must deliver per [`CLAIM_RATE_WINDOW`] to look
+/// healthy. Eight blocks per two seconds is 64 KB/s: far below what any
+/// unchoked connection on a real link delivers, so only genuinely slow
+/// holders are duplicated.
+pub(super) const CLAIM_RATE_MIN_BLOCKS: u32 = 8;
+
+/// Blocks that slide the rate window forward without waiting for it to age
+/// out, so a steadily delivering holder never accumulates a false positive.
+pub(super) const CLAIM_RATE_WINDOW_BLOCKS: u32 = 32;
+
+/// Whether a claimed piece's progress looks too slow to keep exclusive.
+///
+/// Stale by silence (no block for [`STALE_PIECE`]) or stale by rate (fewer
+/// than [`CLAIM_RATE_MIN_BLOCKS`] blocks within the last
+/// [`CLAIM_RATE_WINDOW`]).
+pub(super) fn claim_is_stale(track: &ClaimTrack) -> bool {
+    track.last_block.elapsed() >= STALE_PIECE
+        || (track.window.elapsed() >= CLAIM_RATE_WINDOW && track.blocks < CLAIM_RATE_MIN_BLOCKS)
+}
+
 /// Pick the rarest piece the peer can serve.
 ///
 /// `allowed_fast` restricts the choice to the peer's allowed-fast set, which
@@ -79,10 +108,12 @@ fn claim_stale_piece(
     peer_has: Option<&Bitfield>,
     skip: Option<&BTreeSet<u32>>,
 ) -> Claim {
-    for (piece, at) in shared.stale_claims() {
-        if at.elapsed() < STALE_PIECE {
-            // Sorted stalest first: everything after this is fresher.
-            break;
+    for (piece, track) in shared.stale_claims() {
+        if !claim_is_stale(&track) {
+            // Sorted stalest first by last block, but a trickling holder can
+            // be rate-stale while a silent-fresh one is not, so keep
+            // scanning for the first genuinely stale claim.
+            continue;
         }
         let index = piece as usize;
         if have.get(index) || !shared.wanted.get(index) {
@@ -242,7 +273,14 @@ mod tests {
         let at = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
         let mut claimed = shared.claimed.lock().unwrap();
         for &piece in pieces {
-            claimed.insert(piece, at);
+            claimed.insert(
+                piece,
+                ClaimTrack {
+                    last_block: at,
+                    window: at,
+                    blocks: 0,
+                },
+            );
         }
     }
 
@@ -280,7 +318,7 @@ mod tests {
             .find(|&(piece, _)| piece == 5)
             .unwrap()
             .1;
-        assert!(refreshed.elapsed() < Duration::from_secs(1));
+        assert!(refreshed.last_block.elapsed() < Duration::from_secs(1));
         std::fs::remove_dir_all(directory).unwrap();
     }
 
@@ -383,6 +421,96 @@ mod tests {
             claim_piece(&shared, None, None, None),
             Claim::Done
         ));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_trickling_claim_is_duplicated_once_its_rate_looks_slow() {
+        // The holder keeps sending the occasional block, so the piece is
+        // never silent-stale; too few blocks in the rate window still marks
+        // it stale for duplication, or the tail of a download would crawl at
+        // the trickling holder's pace.
+        let flags = [false; 8];
+        let (shared, directory) = shared_for(&flags, None, Vec::new());
+        let at = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+        let old_window = Instant::now().checked_sub(Duration::from_secs(3)).unwrap();
+        shared.claimed.lock().unwrap().insert(
+            6,
+            ClaimTrack {
+                last_block: at,
+                window: old_window,
+                blocks: 0,
+            },
+        );
+        assert!(matches!(
+            claim_piece(&shared, None, None, None),
+            Claim::Piece(6)
+        ));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_healthily_progressing_claim_is_never_duplicated() {
+        let flags = [false; 8];
+        let (shared, directory) = shared_for(&flags, None, Vec::new());
+        let at = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+        let old_window = Instant::now().checked_sub(Duration::from_secs(3)).unwrap();
+        shared.claimed.lock().unwrap().insert(
+            6,
+            ClaimTrack {
+                last_block: at,
+                window: old_window,
+                blocks: CLAIM_RATE_MIN_BLOCKS,
+            },
+        );
+        assert!(matches!(
+            claim_piece(&shared, None, None, None),
+            Claim::Done
+        ));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn enough_blocks_slide_the_rate_window_forward() {
+        // A steadily delivering holder must not accumulate a stale-looking
+        // window: CLAIM_RATE_WINDOW_BLOCKS blocks restart the window.
+        let mut track = ClaimTrack::fresh();
+        track.window = Instant::now().checked_sub(Duration::from_secs(9)).unwrap();
+        for _ in 0..CLAIM_RATE_WINDOW_BLOCKS {
+            track.blocks += 1;
+            if track.blocks >= CLAIM_RATE_WINDOW_BLOCKS {
+                track.window = Instant::now();
+                track.blocks = 0;
+            }
+        }
+        assert!(!claim_is_stale(&track));
+        // The same window that never slid (a trickling holder) does look
+        // stale once it has aged out with too few blocks in it.
+        let mut track = ClaimTrack::fresh();
+        track.window = Instant::now().checked_sub(Duration::from_secs(9)).unwrap();
+        track.blocks = CLAIM_RATE_MIN_BLOCKS - 1;
+        assert!(claim_is_stale(&track));
+    }
+
+    #[test]
+    fn note_block_counts_progress_without_resetting_the_window() {
+        let flags = [false; 8];
+        let (shared, directory) = shared_for(&flags, None, Vec::new());
+        let at = Instant::now().checked_sub(Duration::from_secs(3)).unwrap();
+        shared.claimed.lock().unwrap().insert(
+            2,
+            ClaimTrack {
+                last_block: at,
+                window: at,
+                blocks: 0,
+            },
+        );
+        // One trickling block: the window keeps aging, the counter grows.
+        shared.note_block(2);
+        let track = shared.claimed.lock().unwrap().get(&2).copied().unwrap();
+        assert_eq!(track.blocks, 1);
+        assert!(track.window.elapsed() >= Duration::from_millis(2900));
+        assert!(track.last_block.elapsed() < Duration::from_millis(100));
         std::fs::remove_dir_all(directory).unwrap();
     }
 }

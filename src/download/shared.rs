@@ -9,6 +9,33 @@ pub(super) fn all_pieces(len: usize) -> Bitfield {
     bitfield
 }
 
+/// Progress tracker for one claimed piece.
+///
+/// A claim is duplicable when the piece goes silent ([`claim::STALE_PIECE`])
+/// or when its recent progress is too slow: a holder that trickles one block
+/// every few seconds keeps a plain timestamp fresh forever, which is exactly
+/// how the end of a download crawls while dozens of idle connections sit
+/// blocked from helping. The block counter is a sliding window: enough blocks
+/// restart the window, so a steadily delivering holder never looks stale.
+#[derive(Clone, Copy)]
+pub(super) struct ClaimTrack {
+    /// Last time any block for the piece arrived (the plain staleness test).
+    pub(super) last_block: Instant,
+    /// When the current rate window opened.
+    pub(super) window: Instant,
+    /// Blocks received since `window` opened.
+    pub(super) blocks: u32,
+}
+
+impl ClaimTrack {
+    pub(super) fn fresh() -> Self {
+        Self {
+            last_block: Instant::now(),
+            window: Instant::now(),
+            blocks: 0,
+        }
+    }
+}
 pub(super) struct Shared {
     pub(super) info_hash: [u8; 20],
     /// BEP 27: only tracker-provided peers are allowed, so PEX and DHT are off.
@@ -52,13 +79,13 @@ pub(super) struct Shared {
     pub(super) servable: Bitfield,
     pub(super) availability: Mutex<Vec<u32>>,
     pub(super) queue: Mutex<VecDeque<u32>>,
-    /// Pieces a connection claimed, keyed by the last time a block for the
-    /// piece arrived. Endgame recovery (`claim.rs`) duplicates a claimed
-    /// piece nobody has heard from in a while, so a stalled connection cannot
-    /// hold the tail of the download hostage. Entries are only inserted or
-    /// refreshed and removed when the piece completes, so a connection that
-    /// dies can never leak a claim and stall the download.
-    pub(super) claimed: Mutex<BTreeMap<u32, Instant>>,
+    /// Pieces a connection claimed, keyed by the piece's progress tracker.
+    /// Endgame recovery (`claim.rs`) duplicates a claimed piece nobody has
+    /// heard from in a while, so a stalled connection cannot hold the tail of
+    /// the download hostage. Entries are only inserted or refreshed and
+    /// removed when the piece completes, so a connection that dies can never
+    /// leak a claim and stall the download.
+    pub(super) claimed: Mutex<BTreeMap<u32, ClaimTrack>>,
     pub(super) storage: Mutex<Storage>,
     pub(super) downloaded: AtomicU64,
     pub(super) initial_downloaded: u64,
@@ -339,21 +366,35 @@ impl Shared {
     /// resurrect an entry that [`complete_piece`](Self::complete_piece) removed.
     pub(super) fn note_block(&self, index: u32) {
         if (index as usize) < self.num_pieces && !self.have.lock().unwrap().get(index as usize) {
-            self.claimed.lock().unwrap().insert(index, Instant::now());
+            let now = Instant::now();
+            let mut claimed = self.claimed.lock().unwrap();
+            let track = claimed.entry(index).or_insert_with(ClaimTrack::fresh);
+            track.last_block = now;
+            track.blocks += 1;
+            if track.blocks >= claim::CLAIM_RATE_WINDOW_BLOCKS {
+                // Enough progress: slide the rate window forward.
+                track.window = now;
+                track.blocks = 0;
+            }
         }
     }
 
     /// Refresh a piece's claim time, called when the piece is claimed.
     pub(super) fn note_claim(&self, index: u32) {
-        self.claimed.lock().unwrap().insert(index, Instant::now());
+        self.claimed
+            .lock()
+            .unwrap()
+            .insert(index, ClaimTrack::fresh());
     }
 
-    /// Claimed pieces with the last time a block arrived, stalest first.
-    pub(super) fn stale_claims(&self) -> Vec<(u32, Instant)> {
+    /// Claimed pieces with their progress trackers, stalest first.
+    pub(super) fn stale_claims(&self) -> Vec<(u32, ClaimTrack)> {
         let claimed = self.claimed.lock().unwrap();
-        let mut entries: Vec<(u32, Instant)> =
-            claimed.iter().map(|(&piece, &at)| (piece, at)).collect();
-        entries.sort_by_key(|&(_, at)| at);
+        let mut entries: Vec<(u32, ClaimTrack)> = claimed
+            .iter()
+            .map(|(&piece, &track)| (piece, track))
+            .collect();
+        entries.sort_by_key(|&(_, track)| track.last_block);
         entries
     }
 

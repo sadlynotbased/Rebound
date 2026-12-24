@@ -9,8 +9,11 @@ pub(super) const PEER_WINDOW: u32 = 128;
 /// never re-requested from another peer, so the tail of the download crawls
 /// at the stalled peer's pace. The job is cancelled (the base protocol
 /// `cancel`, BEP 3), the piece returns to the queue and the peer skips it for
-/// a while so it does not immediately re-claim it.
-pub(super) const STALE_JOB: Duration = Duration::from_secs(30);
+/// a while so it does not immediately re-claim it. The bound is far below the
+/// historic 30 s: one stalled connection holds up to [`PEER_WINDOW`] blocks
+/// (2 MiB) hostage, and on a real link an unchoked peer answers a request
+/// within a round trip.
+pub(super) const STALE_JOB: Duration = Duration::from_secs(10);
 
 /// How long a reclaimed piece is skipped by the peer that stalled on it.
 const STALE_SKIP: Duration = Duration::from_secs(60);
@@ -109,12 +112,19 @@ fn cancel_job(stream: &mut PeerStream, job: &PieceJob) -> io::Result<()> {
     Ok(())
 }
 
-/// Cancel and requeue jobs whose blocks stopped arriving.
+/// Drop jobs for pieces completed elsewhere, cancel and requeue jobs whose
+/// blocks stopped arriving.
 ///
-/// `skip` records the dropped pieces so the caller does not immediately
-/// re-claim them from the same stalled peer, and `in_flight` is corrected for
-/// the outstanding blocks. Cancel is a base protocol message (BEP 3), so it
-/// is safe for peers without the fast extension.
+/// A connection whose peer stopped sending keeps its whole request window
+/// hostage: up to [`PEER_WINDOW`] blocks never arrive, so the job's `have`
+/// check (which runs on block arrival) never fires and the blocks are never
+/// freed. Jobs for pieces another peer already completed are cancelled right
+/// away so the window is reusable, jobs that stopped receiving blocks are
+/// reclaimed after [`STALE_JOB`]. `skip` records the dropped pieces so the
+/// caller does not immediately re-claim them from the same stalled peer, and
+/// `in_flight` is corrected for the outstanding blocks. Cancel is a base
+/// protocol message (BEP 3), so it is safe for peers without the fast
+/// extension.
 pub(super) fn drop_stale_jobs(
     stream: &mut PeerStream,
     shared: &Shared,
@@ -127,6 +137,15 @@ pub(super) fn drop_stale_jobs(
     let now = Instant::now();
     let mut position = 0;
     while position < jobs.len() {
+        let job = &jobs[position];
+        if shared.have.lock().unwrap().get(job.index as usize) {
+            // Completed by another peer (an endgame duplicate): the rest of
+            // this copy would never be kept, so free the request window.
+            let job = jobs.swap_remove(position);
+            cancel_job(stream, &job)?;
+            *in_flight = in_flight.saturating_sub(job.rejected_in_flight());
+            continue;
+        }
         if now.duration_since(jobs[position].progress) < max_stall {
             position += 1;
             continue;
