@@ -3,6 +3,17 @@
 use super::types::{FeedEntry, FeedError};
 use super::url::resolve_url;
 
+/// Deepest element nesting accepted. Feeds are shallow, so this bounds the
+/// parser's stack use (and the recursive walk over the tree).
+const MAX_DEPTH: usize = 128;
+
+/// Most elements accepted in one document, bounding the size of the tree.
+const MAX_NODES: usize = 100_000;
+
+/// Longest entity reference body we look for. Valid references such as
+/// `&#x10FFFF;` are short, so a distant `;` is not treated as a terminator.
+const MAX_ENTITY_LEN: usize = 32;
+
 /// Parse an RSS or Atom document into entries.
 pub(super) fn parse_feed_xml(body: &str, base: &str) -> Result<Vec<FeedEntry>, FeedError> {
     let root = parse_xml(body)?;
@@ -139,6 +150,7 @@ pub(super) fn parse_xml(input: &str) -> Result<Node, FeedError> {
     let mut root = Node::new(String::new());
     let mut stack: Vec<Node> = Vec::new();
     let mut rest = input;
+    let mut nodes = 0usize;
 
     while !rest.is_empty() {
         if let Some(after) = rest.strip_prefix("<!--") {
@@ -150,7 +162,7 @@ pub(super) fn parse_xml(input: &str) -> Result<Node, FeedError> {
             let end = after
                 .find("]]>")
                 .ok_or_else(|| malformed("unterminated CDATA section"))?;
-            append_text(&mut stack, &mut root, &after[..end]);
+            append_raw_text(&mut stack, &mut root, &after[..end]);
             rest = &after[end + 3..];
         } else if rest.starts_with("<?") {
             let end = rest
@@ -181,6 +193,10 @@ pub(super) fn parse_xml(input: &str) -> Result<Node, FeedError> {
             let self_closing = inner.ends_with('/');
             let inner = inner.trim_end_matches('/');
             let (name, attrs) = parse_tag(inner)?;
+            nodes += 1;
+            if nodes > MAX_NODES {
+                return Err(malformed("too many elements"));
+            }
             let node = Node {
                 name,
                 attrs,
@@ -190,6 +206,9 @@ pub(super) fn parse_xml(input: &str) -> Result<Node, FeedError> {
             if self_closing {
                 attach(&mut stack, &mut root, node);
             } else {
+                if stack.len() >= MAX_DEPTH {
+                    return Err(malformed("element nesting is too deep"));
+                }
                 stack.push(node);
             }
             rest = &rest[end + 1..];
@@ -213,10 +232,19 @@ fn malformed(message: &str) -> FeedError {
 
 /// Append decoded character data to the innermost open element.
 fn append_text(stack: &mut [Node], root: &mut Node, text: &str) {
-    let decoded = decode_entities(text);
+    append_str(stack, root, &decode_entities(text));
+}
+
+/// Append character data verbatim (the content of a CDATA section).
+fn append_raw_text(stack: &mut [Node], root: &mut Node, text: &str) {
+    append_str(stack, root, text);
+}
+
+/// Append already-decoded text to the innermost open element.
+fn append_str(stack: &mut [Node], root: &mut Node, text: &str) {
     match stack.last_mut() {
-        Some(node) => node.text.push_str(&decoded),
-        None => root.text.push_str(&decoded),
+        Some(node) => node.text.push_str(text),
+        None => root.text.push_str(text),
     }
 }
 
@@ -288,13 +316,18 @@ fn local_name(name: &str) -> &str {
 }
 
 /// Decode the predefined XML entities and numeric character references.
+///
+/// The search for the terminating `;` is bounded to [`MAX_ENTITY_LEN`], so a
+/// hostile document full of bare `&` characters stays linear instead of
+/// rescanning the rest of the input for each one.
 fn decode_entities(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
     while let Some(index) = rest.find('&') {
         out.push_str(&rest[..index]);
         let after = &rest[index + 1..];
-        let Some(end) = after.find(';') else {
+        let end = after.find(';').filter(|end| *end <= MAX_ENTITY_LEN);
+        let Some(end) = end else {
             out.push('&');
             rest = after;
             continue;

@@ -1,6 +1,8 @@
 use crate::feed::latest;
-use crate::feed::xml::parse_feed_xml;
+use crate::feed::xml::{parse_feed_xml, parse_xml};
 use crate::feed::FeedError;
+
+const BASE: &str = "http://example.com/feed";
 
 #[test]
 fn parses_rss_items_and_resolves_relative_links() {
@@ -86,4 +88,47 @@ fn rejects_malformed_xml() {
         parse_feed_xml("<rss><item></rss>", "http://example.com/feed"),
         Err(FeedError::Malformed(_))
     ));
+}
+
+#[test]
+fn cdata_content_is_not_entity_decoded() {
+    let xml = r#"<rss><channel><item>
+            <title><![CDATA[A &amp; B < C]]></title>
+            <link>x.torrent</link>
+        </item></channel></rss>"#;
+    let entries = parse_feed_xml(xml, BASE).unwrap();
+    assert_eq!(entries[0].title.as_deref(), Some("A &amp; B < C"));
+}
+
+#[test]
+fn rejects_unbounded_nesting() {
+    let xml = format!("{}{}", "<a>".repeat(100_000), "</a>".repeat(100_000));
+    assert!(matches!(
+        parse_feed_xml(&xml, BASE),
+        Err(FeedError::Malformed(_))
+    ));
+}
+
+#[test]
+fn rejects_documents_with_too_many_elements() {
+    let xml = format!("<rss>{}</rss>", "<a/>".repeat(200_000));
+    assert!(matches!(
+        parse_feed_xml(&xml, BASE),
+        Err(FeedError::Malformed(_))
+    ));
+}
+
+#[test]
+fn decoding_many_ampersands_stays_linear() {
+    // Every `&` used to rescan the rest of the text for a `;`, so this input
+    // was quadratic. The bound is generous: the bounded scan takes milliseconds.
+    let text = "&".repeat(200_000);
+    let xml = format!("<rss><channel><title>{text}</title></channel></rss>");
+    let started = std::time::Instant::now();
+    let root = parse_xml(&xml).unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    assert_eq!(
+        root.children()[0].children()[0].children()[0].trimmed_text(),
+        Some(text)
+    );
 }
