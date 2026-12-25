@@ -58,7 +58,9 @@ pub(super) fn spawn_listener(
             });
         }
         Err(error) => {
-            eprintln!("  could not listen for uTP peers on UDP port {port}: {error}");
+            ui::message(&format!(
+                "  could not listen for uTP peers on UDP port {port}: {error}"
+            ));
         }
     }
     Ok(())

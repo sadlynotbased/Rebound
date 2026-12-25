@@ -104,7 +104,7 @@ pub(super) fn announce_partial_seed(
     };
     for url in trackers {
         if let Err(error) = announce_paused(url, &request) {
-            eprintln!("  {url}: {error}");
+            ui::message(&format!("  {url}: {error}"));
         }
     }
 }

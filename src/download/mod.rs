@@ -14,6 +14,7 @@ use crate::sha1;
 use crate::storage::Storage;
 use crate::torrent::TorrentFile;
 use crate::tracker::{self, AnnounceRequest, Event};
+use crate::ui;
 use crate::util;
 use crate::zeroconf;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};

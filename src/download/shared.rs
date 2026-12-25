@@ -214,31 +214,21 @@ impl Shared {
         is_partial_seed(&have, &self.wanted)
     }
 
+    /// Keep the sliding speed window fresh.
+    ///
+    /// The live progress bar itself is fed by the engine's monitor thread;
+    /// this only records samples, throttled as before so thousands of pieces
+    /// do not churn the meter.
     pub(super) fn report(&self, total: u64) {
         let now = Instant::now();
         let mut last = self.last_report.lock().unwrap();
-        // Throttle updates so thousands of pieces do not flood the terminal.
         if now.duration_since(*last) < Duration::from_millis(250)
             && self.remaining.load(Ordering::Relaxed) != 0
         {
             return;
         }
         *last = now;
-        let mut meter = self.speed.lock().unwrap();
-        meter.record(now, total);
-        let speed = meter.speed(now);
-        let percent = if self.total_length == 0 {
-            100.0
-        } else {
-            total as f64 * 100.0 / self.total_length as f64
-        };
-        eprint!(
-            "\r  {percent:>6.2}%  {:.2} / {:.2} MB  {:.2} MB/s",
-            total as f64 / 1_000_000.0,
-            self.total_length as f64 / 1_000_000.0,
-            speed / 1_000_000.0
-        );
-        let _ = io::stderr().flush();
+        self.speed.lock().unwrap().record(now, total);
     }
 
     pub(super) fn note_bitfield(&self, bytes: &[u8]) -> Option<Bitfield> {

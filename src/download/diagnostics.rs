@@ -128,19 +128,19 @@ fn sample(shared: &Shared, elapsed: f64) {
             .partial_cmp(&b.rate)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    eprintln!(
+    ui::message(&format!(
         "  reb debug: +{elapsed:.1}s dl={:.1}MB queue={queue} claimed={claimed} conns={} in_flight={total_in_flight}",
         downloaded as f64 / 1_000_000.0,
         peers.len(),
-    );
+    ));
     for line in peers {
-        eprintln!(
+        ui::message(&format!(
             "  reb debug:   {} {:.0} KB/s in_flight={} pieces={}",
             line.address,
             line.rate / 1_000.0,
             line.in_flight,
             line.pieces,
-        );
+        ));
     }
 }
 

@@ -25,7 +25,10 @@ pub(super) fn run_workers(
             break;
         }
         if shared.last_progress.lock().unwrap().elapsed() > options.idle_timeout {
-            eprintln!("  no progress for {:?}, giving up", options.idle_timeout);
+            ui::message(&format!(
+                "  no progress for {:?}, giving up",
+                options.idle_timeout
+            ));
             break;
         }
 
@@ -125,7 +128,7 @@ pub(super) fn refresh_peers(
 ) {
     let mut found = Vec::new();
     if !trackers.is_empty() {
-        found.extend(announce_all(trackers, info_hash, peer_id, port, left));
+        found.extend(announce_all(trackers, info_hash, peer_id, port, left).peers);
     }
     if use_dht {
         let config = dht::Config {
@@ -134,7 +137,7 @@ pub(super) fn refresh_peers(
         };
         match dht::find_peers(info_hash, &config) {
             Ok(lookup) => found.extend(lookup.peers),
-            Err(error) => eprintln!("  dht refresh: {error}"),
+            Err(error) => ui::message(&format!("  dht refresh: {error}")),
         }
     }
     for address in found {

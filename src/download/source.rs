@@ -77,23 +77,23 @@ fn local_data_decision(matched: &LocalDataMatch) -> LocalDataDecision {
 fn check_local_data(torrent: &TorrentFile, directories: &[PathBuf]) -> bool {
     let local = scan_local_data(torrent, directories);
     if local.iter().all(|candidate| candidate.files.is_empty()) {
-        eprintln!("local data: no files found in the given directories");
+        ui::message("local data: no files found in the given directories");
         return false;
     }
     let matched = match_local_data(torrent, &torrent.file_entries(), &local);
     match local_data_decision(&matched) {
         LocalDataDecision::Skip => {
-            eprintln!("local data: every needed file is already present, skipping the download");
+            ui::message("local data: every needed file is already present, skipping the download");
             print_local_matches(&matched);
             true
         }
         LocalDataDecision::Partial => {
-            eprintln!("local data: some files can be re-used");
+            ui::message("local data: some files can be re-used");
             print_local_matches(&matched);
             false
         }
         LocalDataDecision::Download => {
-            eprintln!("local data: no needed file matched");
+            ui::message("local data: no needed file matched");
             false
         }
     }
@@ -102,18 +102,18 @@ fn check_local_data(torrent: &TorrentFile, directories: &[PathBuf]) -> bool {
 /// Print one line per re-usable file plus the re-usable byte count.
 fn print_local_matches(matched: &LocalDataMatch) {
     let bytes: u64 = matched.files.iter().map(|file| file.matched_bytes).sum();
-    eprintln!(
+    ui::message(&format!(
         "  {} file(s), {} bytes re-usable",
         matched.files.len(),
         bytes
-    );
+    ));
     for file in &matched.files {
-        eprintln!(
+        ui::message(&format!(
             "  {} <- {}{}",
             file.path,
             file.local_path,
             if file.whole { "" } else { " (partial)" }
-        );
+        ));
     }
 }
 
@@ -387,6 +387,40 @@ pub(super) fn run_source(
     torrent: Option<&TorrentFile>,
     options: &Options,
 ) -> Result<(), DownloadError> {
+    ui::begin();
+    let result = run_source_inner(
+        info_hash,
+        info_hash_v2,
+        trackers,
+        info_dict,
+        piece_layers,
+        piece_layers_v2,
+        web_seeds,
+        http_seeds,
+        select_only,
+        local_data,
+        torrent,
+        options,
+    );
+    ui::finish();
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_source_inner(
+    info_hash: [u8; 20],
+    info_hash_v2: Option<[u8; 32]>,
+    trackers: &[String],
+    info_dict: Option<Vec<u8>>,
+    piece_layers: Option<&BTreeMap<[u8; 20], Vec<[u8; 20]>>>,
+    piece_layers_v2: Option<&BTreeMap<[u8; 32], Vec<[u8; 32]>>>,
+    web_seeds: &[String],
+    http_seeds: &[String],
+    select_only: Option<&[usize]>,
+    local_data: &[PathBuf],
+    torrent: Option<&TorrentFile>,
+    options: &Options,
+) -> Result<(), DownloadError> {
     // BEP 38: files already on disk may make the whole download unnecessary,
     // so check them before any tracker, DHT or LAN announce. Only a `.torrent`
     // source can be matched up front; a magnet has no file list yet.
@@ -402,14 +436,16 @@ pub(super) fn run_source(
     let resources = resources::Resources::detect();
     let budget = resources.budget();
     let peer_limit = peer_limit(options.max_peers, budget.max_peers);
-    eprintln!(
-        "resources: {:.1} GB free memory, {} cpus, fd limit {} -> using up to {} peers (75% budget)",
-        resources.memory_available as f64 / 1_000_000_000.0,
-        resources.cpus,
-        resources.open_files_limit,
-        peer_limit
-    );
-    eprintln!("info hash: {}", util::hex_encode(&info_hash));
+    if debug_enabled() {
+        ui::message(&format!(
+            "resources: {:.1} GB free memory, {} cpus, fd limit {} -> using up to {} peers (75% budget)",
+            resources.memory_available as f64 / 1_000_000_000.0,
+            resources.cpus,
+            resources.open_files_limit,
+            peer_limit
+        ));
+        ui::message(&format!("info hash: {}", util::hex_encode(&info_hash)));
+    }
 
     // BEP 52 requires trackers, the DHT, LSD and the handshake to use the
     // 20-byte truncated SHA-256 hash for a pure v2 torrent. `info_hash` already
@@ -460,41 +496,44 @@ pub(super) fn run_source(
         let announce_port = if options.listen { options.port } else { 0 };
         let sender = peer_tx.clone();
         let router = Arc::clone(&router);
+        // Start the spinner on the main thread so the steps keep their order.
+        ui::step("DHT lookup");
         thread::spawn(move || {
             let _guard = DiscoveryGuard::new(&router);
-            eprintln!("looking up peers in the DHT...");
             let mut attempts = 0;
-            loop {
+            let mut routed = 0usize;
+            let mut failure = "no peers found".to_string();
+            while routed == 0 && attempts < 3 {
                 attempts += 1;
                 let config = dht::Config {
                     announce_port,
                     ..dht::Config::default()
                 };
-                let mut found_any = false;
                 let mut debug_first = debug_enabled();
                 let lookup_started = Instant::now();
                 let result = dht::find_peers_streaming(&info_hash, &config, &mut |batch| {
                     for address in batch {
-                        found_any = true;
+                        routed += 1;
                         let _ = sender.send(*address);
                     }
                     if debug_first {
-                        eprintln!(
+                        ui::message(&format!(
                             "  reb debug: dht batch of {} at +{:.3} s",
                             batch.len(),
                             lookup_started.elapsed().as_secs_f64()
-                        );
+                        ));
                         debug_first = false;
                     }
                 });
                 match result {
-                    Ok(lookup) => eprintln!("  dht: {} peer(s)", lookup.peers.len()),
-                    Err(error) => eprintln!("  dht: {error}"),
+                    Ok(_) => failure = format!("no peers after {attempts} round(s)"),
+                    Err(error) => failure = error.to_string(),
                 }
-                if found_any || attempts >= 3 {
-                    break;
-                }
-                eprintln!("  no peers yet; retrying the DHT ({attempts}/2)...");
+            }
+            if routed > 0 {
+                ui::step_done("DHT lookup", &peers_word(routed));
+            } else {
+                ui::step_fail("DHT lookup", &failure);
             }
         });
     }
@@ -534,8 +573,8 @@ pub(super) fn run_source(
                 .filter(|url| !trackers.contains(url))
                 .collect();
             if !fresh.is_empty() {
-                eprintln!("  local tracker: {}", fresh.join(", "));
-                for address in announce_all(&fresh, &info_hash, &peer_id, port, left) {
+                ui::message(&format!("local tracker: {}", fresh.join(", ")));
+                for address in announce_all(&fresh, &info_hash, &peer_id, port, left).peers {
                     let _ = sender.send(address);
                 }
             }
@@ -548,40 +587,44 @@ pub(super) fn run_source(
     // announces up front as before: the tracker list is needed for refreshes
     // anyway and its peers seed the pool before the download begins.
     let announce_in_background = info_dict.is_none();
+    if !tracker_list.is_empty() {
+        // Start the spinner on the main thread so the steps keep their order.
+        ui::step("Trackers");
+    }
     if announce_in_background && !tracker_list.is_empty() {
-        eprintln!("announcing to {} tracker(s)...", tracker_list.len());
         let sender = peer_tx.clone();
         let router = Arc::clone(&router);
         let trackers = tracker_list.clone();
+        let tracker_count = tracker_list.len();
         let port = options.port;
         thread::spawn(move || {
             let _guard = DiscoveryGuard::new(&router);
-            for address in announce_all(&trackers, &info_hash, &peer_id, port, 0) {
+            let summary = announce_all(&trackers, &info_hash, &peer_id, port, 0);
+            for address in summary.peers.clone() {
                 let _ = sender.send(address);
             }
+            settle_trackers(&summary, tracker_count);
         });
     } else if !tracker_list.is_empty() {
-        eprintln!("announcing to {} tracker(s)...", tracker_list.len());
-        for address in announce_all(
+        let summary = announce_all(
             &tracker_list,
             &info_hash,
             &peer_id,
             options.port,
             initial_left,
-        ) {
+        );
+        for address in summary.peers.clone() {
             router.route(address);
         }
+        settle_trackers(&summary, tracker_list.len());
     }
 
     // A magnet fetches metadata from whichever peers arrive first; a torrent
     // file already carries it.
     let metadata_bytes = match info_dict {
-        Some(info) => {
-            eprintln!("using metadata from the torrent file");
-            info
-        }
+        Some(info) => info,
         None => {
-            eprintln!("fetching metadata...");
+            ui::step("Metadata");
             let metadata_started = Instant::now();
             let fetched = fetch_metadata(
                 &router,
@@ -591,6 +634,13 @@ pub(super) fn run_source(
                 options.timeout,
                 peer_limit,
             );
+            match &fetched {
+                Ok(_) => ui::step_done(
+                    "Metadata",
+                    &format!("in {:.1} s", metadata_started.elapsed().as_secs_f64()),
+                ),
+                Err(error) => ui::step_fail("Metadata", &error.to_string()),
+            }
             // Nothing was ever discovered and there is no other source: the
             // download cannot start, and `NoPeers` says why more precisely
             // than a metadata error.
@@ -601,12 +651,7 @@ pub(super) fn run_source(
             {
                 return Err(DownloadError::NoPeers);
             }
-            let metadata = fetched?;
-            eprintln!(
-                "  metadata in {:.1} s",
-                metadata_started.elapsed().as_secs_f64()
-            );
-            metadata
+            fetched?
         }
     };
     // A Merkle torrent (BEP 30) has a root hash instead of per-piece hashes.
@@ -649,7 +694,7 @@ pub(super) fn run_source(
         .and_then(|indices| FileSelection::from_indices(&info, indices))
         .filter(|selection| !selection.selects_all(&info));
     if selection.is_some() {
-        eprintln!("  file selection active (BEP 53)");
+        ui::message("  file selection active (BEP 53)");
     }
 
     let name = safe_default_name(&info.name, &info_hash);
@@ -657,22 +702,19 @@ pub(super) fn run_source(
         .output
         .clone()
         .unwrap_or_else(|| PathBuf::from(name));
-    eprintln!(
+    ui::message(&format!(
         "downloading \"{}\" ({} bytes, {} pieces) -> {}",
         info.name,
         info.total_length,
         info.piece_count(),
         output.display()
-    );
+    ));
 
     // Local trackers discovered while metadata was being fetched join the
     // list, so the download refreshes them too (BEP 22).
     while let Ok(fresh) = lan_trackers_rx.try_recv() {
         tracker_list.extend(fresh);
     }
-    // Peers keep arriving while the download runs; this is how many the
-    // discovery sources have produced so far.
-    eprintln!("{} peer(s) available", router.discovered());
 
     let existed = output.exists();
     let storage = Storage::create_with_selection(&output, &info, selection.as_ref())?;
@@ -703,11 +745,11 @@ pub(super) fn run_source(
         options,
         Some(pool),
     )?;
-    eprintln!(
+    ui::message(&format!(
         "done: {} ({:.1} s total)",
         output.display(),
         started.elapsed().as_secs_f64()
-    );
+    ));
     Ok(())
 }
 
@@ -719,6 +761,41 @@ pub(super) fn initial_left(info: Option<&[u8]>) -> u64 {
         .unwrap_or(0)
 }
 
+/// What a round of announces produced.
+#[derive(Debug, Default)]
+pub(super) struct AnnounceSummary {
+    /// Unique peers from every tracker that answered.
+    pub(super) peers: Vec<SocketAddr>,
+    /// Trackers that answered.
+    pub(super) ok: usize,
+}
+
+/// Settle the tracker step with what the announces produced.
+fn settle_trackers(summary: &AnnounceSummary, trackers: usize) {
+    if summary.ok == 0 {
+        ui::step_fail("Trackers", "every tracker failed");
+    } else {
+        ui::step_done(
+            "Trackers",
+            &format!(
+                "{}/{} trackers, {}",
+                summary.ok,
+                trackers,
+                peers_word(summary.peers.len())
+            ),
+        );
+    }
+}
+
+/// "1 peer" or "N peers", for step details.
+fn peers_word(count: usize) -> String {
+    if count == 1 {
+        "1 peer".to_string()
+    } else {
+        format!("{count} peers")
+    }
+}
+
 /// Announce to every tracker in parallel and collect the unique peers.
 pub(super) fn announce_all(
     trackers: &[String],
@@ -726,7 +803,7 @@ pub(super) fn announce_all(
     peer_id: &[u8; 20],
     port: u16,
     left: u64,
-) -> Vec<SocketAddr> {
+) -> AnnounceSummary {
     let request = AnnounceRequest {
         info_hash: *info_hash,
         peer_id: *peer_id,
@@ -748,17 +825,32 @@ pub(super) fn announce_all(
     }
 
     let mut peers = BTreeSet::new();
+    let mut ok = 0usize;
     for handle in handles {
         match handle.join() {
             Ok((url, Ok(response))) => {
-                eprintln!("  {url}: {} peer(s)", response.peers.len());
+                ok += 1;
+                if debug_enabled() {
+                    ui::message(&format!("  {url}: {} peer(s)", response.peers.len()));
+                }
                 peers.extend(response.peers);
             }
-            Ok((url, Err(error))) => eprintln!("  {url}: {error}"),
-            Err(_) => eprintln!("  a tracker thread panicked"),
+            Ok((url, Err(error))) => {
+                if debug_enabled() {
+                    ui::message(&format!("  {url}: {error}"));
+                }
+            }
+            Err(_) => {
+                if debug_enabled() {
+                    ui::message("  a tracker thread panicked");
+                }
+            }
         }
     }
-    peers.into_iter().collect()
+    AnnounceSummary {
+        peers: peers.into_iter().collect(),
+        ok,
+    }
 }
 
 /// Fetch metadata from peers as discovery finds them; the first success wins.
@@ -841,10 +933,10 @@ pub(super) fn fetch_metadata(
                         let mut failed = connect_failed.lock().unwrap();
                         *failed += 1;
                         if connected.load(Ordering::Relaxed) == 0 && *failed == 1 {
-                            eprintln!(
+                            ui::message(&format!(
                                 "  reb debug: first connect failed at +{:.3} s",
                                 fetch_started.elapsed().as_secs_f64()
-                            );
+                            ));
                         }
                     }
                     record("connect failed");
@@ -852,11 +944,11 @@ pub(super) fn fetch_metadata(
                 };
                 connected.fetch_add(1, Ordering::Relaxed);
                 if debug && connected.load(Ordering::Relaxed) == 1 {
-                    eprintln!(
+                    ui::message(&format!(
                         "  reb debug: first peer connected at +{:.3} s ({} failed before)",
                         fetch_started.elapsed().as_secs_f64(),
                         connect_failed.lock().unwrap()
-                    );
+                    ));
                 }
                 if !peer::supports_extension(&handshake.reserved) {
                     record("peer has no extension support");
@@ -870,12 +962,12 @@ pub(super) fn fetch_metadata(
                 match fetched {
                     Ok(metadata) => {
                         if debug {
-                            eprintln!(
+                            ui::message(&format!(
                                 "  reb debug: metadata from {address} at +{:.3} s \
                                  ({} peer(s) connected so far)",
                                 fetch_started.elapsed().as_secs_f64(),
                                 connected.load(Ordering::Relaxed)
-                            );
+                            ));
                         }
                         let _ = sender.send(metadata);
                         stop.store(true, Ordering::Relaxed);
@@ -911,7 +1003,7 @@ pub(super) fn fetch_metadata(
     stop.store(true, Ordering::Relaxed);
     if metadata.is_none() {
         for (message, count) in failures.lock().unwrap().iter() {
-            eprintln!("    {count}x {message}");
+            ui::message(&format!("    {count}x {message}"));
         }
     }
     metadata.ok_or_else(|| {

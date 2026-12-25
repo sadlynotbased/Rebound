@@ -158,7 +158,10 @@ pub(super) fn drop_stale_jobs(
         skip.insert(job.index, now);
         shared.requeue(job.index);
         if debug_enabled() {
-            eprintln!("  reb debug: reclaimed piece {} from {remote}", job.index);
+            ui::message(&format!(
+                "  reb debug: reclaimed piece {} from {remote}",
+                job.index
+            ));
         }
     }
     Ok(())

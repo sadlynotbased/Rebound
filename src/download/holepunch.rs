@@ -216,7 +216,9 @@ pub(super) fn handle_holepunch(
             }
         }
         HolepunchMessage::Error { address, code } => {
-            eprintln!("  holepunch from {remote} for {address} failed: {code}");
+            ui::message(&format!(
+                "  holepunch from {remote} for {address} failed: {code}"
+            ));
         }
     }
     Ok(())

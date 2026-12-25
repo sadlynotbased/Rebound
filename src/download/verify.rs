@@ -34,7 +34,7 @@ pub(super) fn verify_merkle_root(shared: &Shared) -> Result<(), DownloadError> {
             "Merkle root hash does not match the downloaded pieces".to_string(),
         ));
     }
-    eprintln!("  Merkle root verified");
+    ui::message("  Merkle root verified");
     Ok(())
 }
 
@@ -100,7 +100,7 @@ pub(super) fn verify_v2_roots(shared: &Shared) -> Result<(), DownloadError> {
             ));
         }
     }
-    eprintln!("  v2 piece roots verified");
+    ui::message("  v2 piece roots verified");
     Ok(())
 }
 

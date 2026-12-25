@@ -14,6 +14,7 @@
 //! - [`sha1`]: SHA-1, used for piece and metadata verification.
 //! - [`storage`]: writing downloaded pieces to disk.
 //! - [`tracker`]: HTTP and UDP tracker announces.
+//! - [`ui`]: terminal output for a download run (banner, spinners, bar).
 //! - [`util`]: percent encoding and randomness helpers.
 //! - [`zeroconf`]: local peer discovery with mDNS/DNS-SD (BEP 26).
 
@@ -35,5 +36,6 @@ pub mod sha1;
 pub mod storage;
 pub mod torrent;
 pub mod tracker;
+pub mod ui;
 pub mod util;
 pub mod zeroconf;

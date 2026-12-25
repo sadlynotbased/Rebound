@@ -247,7 +247,7 @@ impl PeerPool {
     pub(super) fn note_punched(&self, address: SocketAddr) -> bool {
         let inserted = self.punched.lock().unwrap().insert(address);
         if inserted {
-            eprintln!("  holepunch: {address} is reachable");
+            ui::message(&format!("  holepunch: {address} is reachable"));
         }
         inserted
     }

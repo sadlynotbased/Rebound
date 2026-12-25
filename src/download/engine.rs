@@ -161,15 +161,15 @@ pub(super) fn download_pieces(
                 }
             }
             if verified > 0 {
-                eprintln!("  resume: {verified} v2 piece(s) already on disk");
+                ui::message(&format!("  resume: {verified} v2 piece(s) already on disk"));
             } else if known == 0 {
-                eprintln!("  resume skipped: no v2 piece layers to verify against");
+                ui::message("  resume skipped: no v2 piece layers to verify against");
             }
         }
     } else if resume && !has_piece_hashes {
         // A Merkle torrent known only by its root hash has nothing to check
         // individual pieces against; start over and verify the root instead.
-        eprintln!("  resume skipped: no per-piece hashes for this Merkle torrent");
+        ui::message("  resume skipped: no per-piece hashes for this Merkle torrent");
     } else if resume {
         for index in 0..num_pieces as u32 {
             if !wanted.get(index as usize) {
@@ -204,7 +204,10 @@ pub(super) fn download_pieces(
             }
         }
         if have.count() > 0 {
-            eprintln!("  resume: {} piece(s) already on disk", have.count());
+            ui::message(&format!(
+                "  resume: {} piece(s) already on disk",
+                have.count()
+            ));
         }
     }
 
@@ -274,11 +277,11 @@ pub(super) fn download_pieces(
 
     if remaining == 0 {
         if partial_seed {
-            eprintln!("  partial seed: all wanted pieces are present (BEP 21 upload-only)");
+            ui::message("  partial seed: all wanted pieces are present (BEP 21 upload-only)");
             // The swarm should see us as a partial seed, not a downloader.
             announce_partial_seed(trackers, &shared, peer_id, options.port, downloaded);
         } else {
-            eprintln!("already complete");
+            ui::message("already complete");
         }
         if !options.seed {
             return Ok(());
@@ -331,11 +334,22 @@ pub(super) fn download_pieces(
             *peer_id,
             Arc::clone(&duplicates),
         ) {
-            Ok(()) => eprintln!("listening for peers on port {}", options.port),
-            Err(error) => eprintln!("  could not listen on port {}: {error}", options.port),
+            // Listening is routine; only a failure is worth a line.
+            Ok(()) => {}
+            Err(error) => {
+                ui::message(&format!(
+                    "  could not listen on port {}: {error}",
+                    options.port
+                ));
+            }
         }
     }
     if remaining > 0 {
+        // Feed the progress bar while the download runs; it stops on its own
+        // once every piece is verified (or when the UI ends).
+        let monitor_shared = Arc::clone(&shared);
+        let monitor_pool = Arc::clone(&pool);
+        thread::spawn(move || monitor_progress(monitor_shared, monitor_pool));
         run_workers(
             Arc::clone(&shared),
             pool,
@@ -361,14 +375,13 @@ pub(super) fn download_pieces(
             .load(Ordering::Relaxed)
             .saturating_sub(shared.initial_downloaded);
         let average = transferred as f64 / elapsed.max(0.001) / 1_000_000.0;
-        eprintln!();
-        eprintln!(
+        ui::message(&format!(
             "  {:.2} MB in {:.1} s ({:.2} MB/s average, {:.2} MB uploaded)",
             transferred as f64 / 1_000_000.0,
             elapsed,
             average,
             choke.uploaded() as f64 / 1_000_000.0
-        );
+        ));
         let (missing, incomplete) = {
             let have = shared.have.lock().unwrap();
             (remaining_wanted(&have, &shared.wanted), !have.has_all())
@@ -379,7 +392,7 @@ pub(super) fn download_pieces(
         if incomplete {
             // Every wanted piece arrived, but the torrent stays incomplete
             // (padding-only pieces). Announce the partial-seed state (BEP 21).
-            eprintln!("  partial seed: all wanted pieces are present (BEP 21 upload-only)");
+            ui::message("  partial seed: all wanted pieces are present (BEP 21 upload-only)");
             let downloaded = shared.downloaded.load(Ordering::Relaxed);
             announce_partial_seed(trackers, &shared, peer_id, options.port, downloaded);
         }
@@ -389,12 +402,46 @@ pub(super) fn download_pieces(
         verify_v2_roots(&shared)?;
     }
     if options.seed {
-        eprintln!("seeding; press Ctrl-C to stop");
+        ui::message("seeding; press Ctrl-C to stop");
         loop {
             thread::sleep(Duration::from_secs(3600));
         }
     }
     Ok(())
+}
+
+/// Feed the progress bar until the download finishes or the UI ends.
+///
+/// The bar shows the share of the wanted stream on disk, the sliding-window
+/// speed, and the peers in use out of all peers discovered so far.
+fn monitor_progress(shared: Arc<Shared>, pool: Arc<PeerPool>) {
+    // Bytes of wanted pieces the torrent holds in total.
+    let total_bytes: u64 = (0..shared.num_pieces)
+        .filter(|&index| shared.wanted.get(index))
+        .map(|index| shared.piece_len(index as u32))
+        .sum();
+    while !shared.finished.load(Ordering::Relaxed) && !ui::stopped() {
+        thread::sleep(Duration::from_millis(250));
+        push_progress(&shared, &pool, total_bytes);
+    }
+    // Freeze the bar at its final state before it settles.
+    push_progress(&shared, &pool, total_bytes);
+}
+
+/// Sample the shared state and the peer pool into one progress update.
+fn push_progress(shared: &Shared, pool: &PeerPool, total_bytes: u64) {
+    let speed = shared.speed.lock().unwrap().speed(Instant::now());
+    let (peers_used, peers_found) = {
+        let state = pool.state.lock().unwrap();
+        (state.connected.len(), state.seen.len())
+    };
+    ui::progress(ui::Progress {
+        total_bytes,
+        left_bytes: shared.left(),
+        speed_bps: speed,
+        peers_used,
+        peers_found,
+    });
 }
 
 #[cfg(test)]

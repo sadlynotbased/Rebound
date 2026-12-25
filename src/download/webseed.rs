@@ -199,7 +199,7 @@ where
         }
         if let Err(error) = fetch(piece, &shared) {
             shared.requeue(piece);
-            eprintln!("  {label}: {error}");
+            ui::message(&format!("  {label}: {error}"));
             break;
         }
     }
