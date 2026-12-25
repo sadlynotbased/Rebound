@@ -10,9 +10,10 @@ pub(super) enum Claim {
 ///
 /// Endgame recovery duplicates requests so the tail of a download is not held
 /// hostage by one stalled connection. A peer with a free request window
-/// duplicates the stalest claimed piece it can serve instead of idling, and
-/// claiming refreshes the piece's timestamp, so several idle peers spread
-/// over different stale pieces instead of stacking on one.
+/// duplicates the stalest claimed piece it can serve instead of idling.
+/// How many idle peers may join one piece is bounded by
+/// [`MAX_PIECE_DOWNLOADERS`], so they spread over different stale pieces
+/// instead of stacking on one.
 pub(super) const STALE_PIECE: Duration = Duration::from_secs(5);
 
 /// Length of the progress-rate window for a claimed piece.
@@ -64,6 +65,57 @@ pub(super) const MAX_PIECE_DOWNLOADERS: u32 = 3;
 /// with no live downloader, would hold the piece hostage until the idle
 /// timeout.
 pub(super) const DUP_LIFETIME: Duration = session::STALE_JOB;
+
+/// Live downloader count of a claimed piece's admission entry, re-based
+/// once the entry's history has expired (see [`DUP_LIFETIME`]).
+fn counted_downloaders(track: &DupTrack) -> u32 {
+    if track.dup_at.elapsed() >= DUP_LIFETIME {
+        1
+    } else {
+        track.downloaders
+    }
+}
+
+/// Whether `piece` may admit another downloader right now.
+fn admits_downloader(shared: &Shared, piece: u32) -> bool {
+    let claims = dup_claims().lock().unwrap();
+    claims
+        .get(&claim_key(shared, piece))
+        .map(counted_downloaders)
+        .unwrap_or(1)
+        < MAX_PIECE_DOWNLOADERS
+}
+
+/// Claimed pieces in `queue` that are at their downloader cap.
+///
+/// An admission entry only counts when the piece is still live in
+/// `claimed`: the admission map is keyed by the download's address, and
+/// addresses are recycled, so a leftover entry from a finished download
+/// must not gate a new one's pieces. The probe rides along the same scan
+/// [`pick_piece`] already pays, so the per-claim cost stays proportional
+/// to the scan itself.
+fn capped_duplicates(
+    claimed: &BTreeMap<u32, ClaimTrack>,
+    shared: &Shared,
+    queue: &VecDeque<u32>,
+) -> BTreeSet<u32> {
+    let claims = dup_claims().lock().unwrap();
+    if claims.is_empty() {
+        return BTreeSet::new();
+    }
+    queue
+        .iter()
+        .filter(|piece| {
+            claimed.contains_key(piece)
+                && claims
+                    .get(&claim_key(shared, **piece))
+                    .map(counted_downloaders)
+                    .unwrap_or(1)
+                    >= MAX_PIECE_DOWNLOADERS
+        })
+        .copied()
+        .collect()
+}
 
 /// How many missing pieces still count as endgame for queueing, widening
 /// [`Shared::endgame`]'s absolute floor of 4.
@@ -134,6 +186,33 @@ pub(super) fn choose_piece(
     allowed_fast: Option<&BTreeSet<u32>>,
     skip: Option<&BTreeSet<u32>>,
 ) -> Option<usize> {
+    pick_piece(
+        queue,
+        have,
+        availability,
+        peer_has,
+        allowed_fast,
+        skip,
+        None,
+    )
+}
+
+/// [`choose_piece`] plus a `closed` filter.
+///
+/// Pieces in `closed` (claimed pieces at their downloader cap,
+/// [`MAX_PIECE_DOWNLOADERS`]) are not claimable: an idle peer that waits
+/// out the cap costs nothing, and the gate reopens when a downloader
+/// requeues its piece or the admission history expires. Without the gate
+/// every idle connection in endgame would pile onto the same piece.
+fn pick_piece(
+    queue: &VecDeque<u32>,
+    have: &Bitfield,
+    availability: &[u32],
+    peer_has: Option<&Bitfield>,
+    allowed_fast: Option<&BTreeSet<u32>>,
+    skip: Option<&BTreeSet<u32>>,
+    closed: Option<&BTreeSet<u32>>,
+) -> Option<usize> {
     let mut best: Option<usize> = None;
     for position in 0..queue.len() {
         let piece = queue[position];
@@ -142,6 +221,12 @@ pub(super) fn choose_piece(
             continue;
         }
         if skip.map(|skip| skip.contains(&piece)).unwrap_or(false) {
+            continue;
+        }
+        if closed
+            .map(|closed| closed.contains(&piece))
+            .unwrap_or(false)
+        {
             continue;
         }
         if let Some(allowed) = allowed_fast {
@@ -171,10 +256,11 @@ pub(super) fn choose_piece(
 /// Called when the queue offers nothing claimable: every missing piece is
 /// claimed by some connection, or none of them can be served by this peer.
 /// Rather than idle while a stalled holder trickles, the peer joins the
-/// piece's downloaders once no block has arrived for [`STALE_PIECE`]. Pieces
-/// we already have, do not want, or this peer lacks are skipped, and the
-/// chosen piece's timestamp is refreshed so the next idle peer duplicates a
-/// different one.
+/// piece's downloaders once no block has arrived for [`STALE_PIECE`] — but
+/// only while the piece is below its downloader cap
+/// ([`MAX_PIECE_DOWNLOADERS`]), so duplicates spread over stale pieces
+/// instead of stacking on the stalest one. Pieces we already have, do not
+/// want, or this peer lacks are skipped.
 fn claim_stale_piece(
     shared: &Shared,
     have: &Bitfield,
@@ -201,6 +287,11 @@ fn claim_stale_piece(
         {
             continue;
         }
+        if !admits_downloader(shared, piece) {
+            // Already at its downloader cap: another stale piece, or none,
+            // gets this peer's help.
+            continue;
+        }
         shared.note_claim(piece);
         return Claim::Piece(piece);
     }
@@ -213,7 +304,9 @@ fn claim_stale_piece(
 /// its allowed-fast set (BEP 6); when it is unchoked every piece it has is
 /// fair game. Pieces in `skip` are never claimed from this peer. When the
 /// queue offers nothing claimable, a stale claimed piece is duplicated
-/// instead: see [`claim_stale_piece`].
+/// instead: see [`claim_stale_piece`]. Claimed pieces at their downloader
+/// cap ([`MAX_PIECE_DOWNLOADERS`]) are passed over while anything else is
+/// claimable, so endgame duplicates spread instead of piling up.
 pub(super) fn claim_piece(
     shared: &Shared,
     peer_has: Option<&Bitfield>,
@@ -234,7 +327,27 @@ pub(super) fn claim_piece(
         };
     }
 
-    match choose_piece(&queue, &have, &availability, peer_has, allowed_fast, skip) {
+    // Claimed pieces at their downloader cap are not claimable: the scan
+    // passes them over while any other piece can serve this peer. The gate
+    // only matters while some queued piece is at its cap, so the common
+    // case runs the plain scan.
+    let claimed = shared.claimed.lock().unwrap();
+    let capped = capped_duplicates(&claimed, shared, &queue);
+    drop(claimed);
+    let position = if capped.is_empty() {
+        choose_piece(&queue, &have, &availability, peer_has, allowed_fast, skip)
+    } else {
+        pick_piece(
+            &queue,
+            &have,
+            &availability,
+            peer_has,
+            allowed_fast,
+            skip,
+            Some(&capped),
+        )
+    };
+    match position {
         Some(position) => {
             let piece = queue.remove(position).unwrap();
             if keep_claim_in_queue(shared, piece, &availability) {
