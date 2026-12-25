@@ -79,14 +79,23 @@ impl PieceJob {
     }
 }
 
-pub(super) fn request_block(
-    stream: &mut PeerStream,
+/// Wire size of one `request`/`cancel` message: the 4-byte length prefix, the
+/// 1-byte id and three 4-byte integers.
+pub(super) const TRIPLET_MESSAGE_SIZE: usize = 4 + 1 + 3 * 4;
+
+/// Encode one `request` message into `writer` without flushing it.
+///
+/// Used both for single writes (on the stack, one syscall) and for bursts: a
+/// full [`PEER_WINDOW`] fill is otherwise two tiny syscalls per 17-byte
+/// message, which costs far more than the copy into one buffer.
+pub(super) fn encode_request<W: Write>(
+    writer: &mut W,
     index: u32,
     block: u32,
     length: u32,
 ) -> io::Result<()> {
     wire::write_message(
-        stream,
+        writer,
         &wire::Message::Request {
             index,
             begin: block * wire::BLOCK_SIZE,
@@ -95,12 +104,32 @@ pub(super) fn request_block(
     )
 }
 
+pub(super) fn request_block(
+    stream: &mut PeerStream,
+    index: u32,
+    block: u32,
+    length: u32,
+) -> io::Result<()> {
+    // Encoded on the stack and written once, so the length prefix and body
+    // leave in a single syscall.
+    let mut encoded = [0u8; TRIPLET_MESSAGE_SIZE];
+    let mut sink: &mut [u8] = &mut encoded;
+    encode_request(&mut sink, index, block, length)?;
+    let filled = TRIPLET_MESSAGE_SIZE - sink.len();
+    stream.write_all(&encoded[..filled])
+}
+
 /// Cancel every block of `job` the peer has not sent yet (BEP 3).
+///
+/// The cancels are encoded into one buffer and written with a single
+/// `write_all`: re-choking or reclaiming a stalled piece cancels up to
+/// [`PEER_WINDOW`] blocks at once.
 fn cancel_job(stream: &mut PeerStream, job: &PieceJob) -> io::Result<()> {
+    let mut batch = Vec::with_capacity(job.requested as usize * TRIPLET_MESSAGE_SIZE);
     for block in 0..job.requested {
         if !job.received[block as usize] {
             wire::write_message(
-                stream,
+                &mut batch,
                 &wire::Message::Cancel {
                     index: job.index,
                     begin: block * wire::BLOCK_SIZE,
@@ -109,7 +138,7 @@ fn cancel_job(stream: &mut PeerStream, job: &PieceJob) -> io::Result<()> {
             )?;
         }
     }
-    Ok(())
+    stream.write_all(&batch)
 }
 
 /// Drop jobs for pieces completed elsewhere, cancel and requeue jobs whose
@@ -283,6 +312,10 @@ pub(super) fn run_peer(
     let mut hash_rejected: BTreeSet<u32> = BTreeSet::new();
     // Cumulative piece bytes, for the REB_DEBUG per-peer diagnostics.
     let mut conn_bytes = 0u64;
+    // Reused buffer for each request burst, so filling the window does not
+    // reallocate (see the fill loop below).
+    let mut request_batch: Vec<u8> =
+        Vec::with_capacity(PEER_WINDOW as usize * TRIPLET_MESSAGE_SIZE);
 
     let result = (|| -> io::Result<()> {
         loop {
@@ -394,12 +427,22 @@ pub(super) fn run_peer(
                 skip.extend(stale.keys().copied());
                 let skip = (!skip.is_empty()).then_some(skip);
                 // Fill the request window across as many pieces as needed.
+                // Requests are encoded into one shared buffer first and
+                // written with a single `write_all` below: a deep window is
+                // many 17-byte messages, and two tiny syscalls per message
+                // (length prefix and body) cost far more than the copy.
+                request_batch.clear();
                 while in_flight < PEER_WINDOW {
                     let mut requested = false;
                     for job in jobs.iter_mut() {
                         if job.requested < job.block_count && in_flight < PEER_WINDOW {
                             let block = job.requested;
-                            request_block(stream, job.index, block, job.block_length(block))?;
+                            encode_request(
+                                &mut request_batch,
+                                job.index,
+                                block,
+                                job.block_length(block),
+                            )?;
                             job.requested += 1;
                             in_flight += 1;
                             requested = true;
@@ -426,6 +469,10 @@ pub(super) fn run_peer(
                         }
                         Claim::Done => break,
                     }
+                }
+                // The whole burst leaves in one write, before the read below.
+                if !request_batch.is_empty() {
+                    stream.write_all(&request_batch)?;
                 }
             }
 

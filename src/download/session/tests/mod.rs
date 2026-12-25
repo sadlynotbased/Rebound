@@ -77,3 +77,55 @@ fn idle_shared_for(info_hash: [u8; 20]) -> (Arc<Shared>, PathBuf) {
     });
     (shared, directory)
 }
+
+/// A burst of encoded requests decodes exactly like individually written
+/// messages, byte for byte.
+#[test]
+fn encoded_request_bursts_decode_like_individual_messages() {
+    let mut batch = Vec::new();
+    encode_request(&mut batch, 3, 2, wire::BLOCK_SIZE).unwrap();
+    encode_request(&mut batch, 0, 0, 4).unwrap();
+    assert_eq!(batch.len(), 2 * TRIPLET_MESSAGE_SIZE);
+
+    let mut reader: &[u8] = &batch;
+    let first = wire::read_message(&mut reader).unwrap().unwrap();
+    assert_eq!(
+        first,
+        wire::Message::Request {
+            index: 3,
+            begin: 2 * wire::BLOCK_SIZE,
+            length: wire::BLOCK_SIZE,
+        }
+    );
+    let second = wire::read_message(&mut reader).unwrap().unwrap();
+    assert_eq!(
+        second,
+        wire::Message::Request {
+            index: 0,
+            begin: 0,
+            length: 4,
+        }
+    );
+    // Nothing extra followed the burst.
+    assert!(wire::read_message(&mut reader).unwrap().is_none());
+}
+
+/// `request_block`'s stack encoding matches a plainly written request.
+#[test]
+fn request_block_encoding_matches_wire_message() {
+    let mut wire_bytes = Vec::new();
+    wire::write_message(
+        &mut wire_bytes,
+        &wire::Message::Request {
+            index: 7,
+            begin: 3 * wire::BLOCK_SIZE,
+            length: 5,
+        },
+    )
+    .unwrap();
+    let mut encoded = [0u8; TRIPLET_MESSAGE_SIZE];
+    let mut sink: &mut [u8] = &mut encoded;
+    encode_request(&mut sink, 7, 3, 5).unwrap();
+    assert_eq!(TRIPLET_MESSAGE_SIZE - sink.len(), wire_bytes.len());
+    assert_eq!(&encoded[..wire_bytes.len()], wire_bytes.as_slice());
+}
