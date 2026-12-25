@@ -1,5 +1,6 @@
 //! Peer messages: length-prefixed framing and the standard message set.
 
+use std::cell::RefCell;
 use std::io::{self, Read, Write};
 
 /// Largest message we accept from a peer. Blocks are 16 KiB, metadata pieces
@@ -102,7 +103,28 @@ pub enum Message {
     HashReject(HashRequestHeader),
 }
 
+/// Largest message read into the reusable per-thread scratch buffer.
+///
+/// Anything bigger (piece blocks, whole bitfields, large extension payloads)
+/// is read into a buffer the message then owns, so its bulk fields can take
+/// over that memory without a second copy.
+const INLINE_MAX: usize = 1024;
+
+thread_local! {
+    /// Reusable read buffer for small inbound message payloads. One buffer
+    /// per thread: each connection reads on its own thread, and a single
+    /// read call is never interleaved with another on the same thread.
+    static READ_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    /// Reusable frame buffer for outbound messages (length prefix included).
+    static WRITE_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
 /// Read one message; `Ok(None)` means the peer closed the connection cleanly.
+///
+/// The hot inbound message is a 16 KiB block: it is read exactly once into a
+/// buffer the `piece` message then owns (no intermediate copy), while small
+/// chatty messages (`have`, `request`, `cancel`, choke state) reuse a
+/// per-thread buffer so they do not churn the allocator.
 pub fn read_message<R: Read>(reader: &mut R) -> io::Result<Option<Message>> {
     let mut length_buffer = [0u8; 4];
     match reader.read_exact(&mut length_buffer) {
@@ -120,9 +142,27 @@ pub fn read_message<R: Read>(reader: &mut R) -> io::Result<Option<Message>> {
             "peer message too large",
         ));
     }
-    let mut payload = vec![0u8; length as usize];
-    reader.read_exact(&mut payload)?;
+    let length = length as usize;
+    if length <= INLINE_MAX {
+        READ_SCRATCH.with(|scratch| -> io::Result<Option<Message>> {
+            let mut scratch = scratch.borrow_mut();
+            scratch.clear();
+            scratch.resize(length, 0);
+            reader.read_exact(&mut scratch[..])?;
+            Ok(Some(parse_payload(&scratch)?))
+        })
+    } else {
+        let mut payload = vec![0u8; length];
+        reader.read_exact(&mut payload)?;
+        Ok(Some(parse_owned_payload(payload)?))
+    }
+}
 
+/// Parse a message from a borrowed payload (the id byte included).
+///
+/// Used for messages read into the scratch buffer: every field the message
+/// owns is bounded by [`INLINE_MAX`], so copying them out is cheap.
+fn parse_payload(payload: &[u8]) -> io::Result<Message> {
     let id = payload[0];
     let body = &payload[1..];
     let message = match id {
@@ -220,7 +260,38 @@ pub fn read_message<R: Read>(reader: &mut R) -> io::Result<Option<Message>> {
             payload: body.to_vec(),
         },
     };
-    Ok(Some(message))
+    Ok(message)
+}
+
+/// Parse a message from a payload buffer the reader owns.
+///
+/// The bulk fields take over parts of `payload` with `split_off`, so a
+/// received block is copied zero times before the session places it into the
+/// piece buffer it belongs to. Fixed-size messages fall back to
+/// [`parse_payload`], which they only need for validation anyway.
+fn parse_owned_payload(mut payload: Vec<u8>) -> io::Result<Message> {
+    let id = payload[0];
+    match id {
+        PIECE => {
+            if payload.len() < 9 {
+                return Err(invalid("piece message"));
+            }
+            let index = u32::from_be_bytes(payload[1..5].try_into().unwrap());
+            let begin = u32::from_be_bytes(payload[5..9].try_into().unwrap());
+            let data = payload.split_off(9);
+            Ok(Message::Piece { index, begin, data })
+        }
+        BITFIELD => Ok(Message::Bitfield(payload.split_off(1))),
+        EXTENDED => {
+            if payload.len() < 2 {
+                return Err(invalid("extended message"));
+            }
+            let id = payload[1];
+            let body = payload.split_off(2);
+            Ok(Message::Extended { id, payload: body })
+        }
+        _ => parse_payload(&payload),
+    }
 }
 
 fn parse_triplet(body: &[u8]) -> io::Result<(u32, u32, u32)> {
@@ -276,14 +347,12 @@ fn invalid(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("invalid {what}"))
 }
 
-/// Write a message with its length prefix.
-pub fn write_message<W: Write>(writer: &mut W, message: &Message) -> io::Result<()> {
-    let mut payload = Vec::new();
+/// Append the message payload (the id and body, without the length prefix)
+/// to `payload`.
+fn write_payload(payload: &mut Vec<u8>, message: &Message) {
     match message {
-        Message::KeepAlive => {
-            writer.write_all(&[0, 0, 0, 0])?;
-            return Ok(());
-        }
+        // Handled by the caller: a keep-alive is just the zero length prefix.
+        Message::KeepAlive => {}
         Message::Choke => payload.push(CHOKE),
         Message::Unchoke => payload.push(UNCHOKE),
         Message::Interested => payload.push(INTERESTED),
@@ -357,22 +426,45 @@ pub fn write_message<W: Write>(writer: &mut W, message: &Message) -> io::Result<
         }
         Message::HashRequest(header) => {
             payload.push(HASH_REQUEST);
-            write_hash_header(&mut payload, header);
+            write_hash_header(payload, header);
         }
         Message::Hashes { header, hashes } => {
             payload.push(HASHES);
-            write_hash_header(&mut payload, header);
+            write_hash_header(payload, header);
             for hash in hashes {
                 payload.extend_from_slice(hash);
             }
         }
         Message::HashReject(header) => {
             payload.push(HASH_REJECT);
-            write_hash_header(&mut payload, header);
+            write_hash_header(payload, header);
         }
     }
-    writer.write_all(&(payload.len() as u32).to_be_bytes())?;
-    writer.write_all(&payload)
+}
+
+/// Write a message with its length prefix.
+///
+/// The length prefix and payload are assembled into one reusable per-thread
+/// buffer and handed to the writer with a single `write_all`, so a small
+/// message leaves in one syscall instead of two. Callers that batch several
+/// messages into their own buffer before writing (the session's request and
+/// cancel bursts) keep working unchanged: this function still produces
+/// exactly the same framed byte stream, it only writes it in one piece.
+pub fn write_message<W: Write>(writer: &mut W, message: &Message) -> io::Result<()> {
+    if let Message::KeepAlive = message {
+        return writer.write_all(&[0, 0, 0, 0]);
+    }
+    WRITE_SCRATCH.with(|scratch| {
+        let mut frame = scratch.borrow_mut();
+        frame.clear();
+        // Placeholder for the length prefix, patched once the payload is in.
+        frame.extend_from_slice(&[0, 0, 0, 0]);
+        write_payload(&mut frame, message);
+        let length = u32::try_from(frame.len() - 4)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "message too large to send"))?;
+        frame[..4].copy_from_slice(&length.to_be_bytes());
+        writer.write_all(&frame)
+    })
 }
 
 #[cfg(test)]

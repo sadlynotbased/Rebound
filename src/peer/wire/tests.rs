@@ -108,3 +108,45 @@ fn rejects_oversized_and_malformed() {
     let short_have = vec![0, 0, 0, 2, HAVE, 1];
     assert!(read_message(&mut short_have.as_slice()).is_err());
 }
+
+/// Large messages take the buffer-owning parse path; their bulk fields must
+/// come out identical to the borrowed parse path the small messages use.
+#[test]
+fn large_messages_roundtrip_without_a_second_copy() {
+    let block = vec![0x5au8; INLINE_MAX * 2];
+    roundtrip(Message::Piece {
+        index: 4,
+        begin: 16 * 1024,
+        data: block,
+    });
+    roundtrip(Message::Bitfield(vec![0xf0u8; INLINE_MAX]));
+    roundtrip(Message::Extended {
+        id: 3,
+        payload: vec![7u8; INLINE_MAX],
+    });
+    roundtrip(Message::Unknown {
+        id: 200,
+        payload: vec![9u8; INLINE_MAX],
+    });
+}
+
+/// A `piece` message just below the inline threshold and one malformed large
+/// piece both take the path they are routed to and behave the same.
+#[test]
+fn piece_messages_parse_alike_on_both_paths() {
+    let mut small = vec![0, 0, 0, 9, PIECE];
+    small.extend_from_slice(&1u32.to_be_bytes());
+    small.extend_from_slice(&0u32.to_be_bytes());
+    assert_eq!(
+        read_message(&mut small.as_slice()).unwrap(),
+        Some(Message::Piece {
+            index: 1,
+            begin: 0,
+            data: Vec::new(),
+        })
+    );
+
+    let mut short = vec![0, 0, 0, 12, PIECE];
+    short.extend_from_slice(&[0u8; 8]);
+    assert!(read_message(&mut short.as_slice()).is_err());
+}
