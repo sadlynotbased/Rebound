@@ -63,11 +63,18 @@ pub(super) fn run_workers(
             state = pool.state.lock().unwrap();
         }
 
-        // Nothing connected: re-query trackers and the DHT, so a download
-        // continues after a network switch or outage.
-        if state.active == 0
-            && last_refresh.elapsed() >= options.refresh_interval
-            && pool.start_refresh()
+        // Nothing connected, or connected peers have completed nothing for
+        // a while (every one of them stalled): re-query trackers and the
+        // DHT, so a download continues after a network switch or outage and
+        // a stalled tail can still be introduced to a peer holding the
+        // missing pieces.
+        let stalled = shared.last_progress.lock().unwrap().elapsed() >= STALLED_REFRESH;
+        if refresh_due(
+            state.active,
+            stalled,
+            last_refresh.elapsed(),
+            options.refresh_interval,
+        ) && pool.start_refresh()
         {
             last_refresh = Instant::now();
             let pool_refresh = Arc::clone(&pool);
@@ -116,6 +123,34 @@ pub(super) fn run_workers(
     }
 }
 
+/// How long without a completed piece before connected peers count as
+/// stalled and the pool asks trackers and the DHT for fresh ones.
+///
+/// Stale-claim recovery (`claim.rs`) duplicates the pieces of connections
+/// that trickle or stop — but only to peers that are already connected and
+/// hold the data. When every connection is stalled, which is where the last
+/// pieces of a download tend to live, no amount of duplication helps: only
+/// a fresh announce can introduce a peer that has the missing pieces. The
+/// download used to re-announce only while nothing was connected at all, so
+/// a tail held by dead connections never refreshed.
+const STALLED_REFRESH: Duration = Duration::from_secs(2 * 60);
+
+/// Whether the pool should ask trackers and the DHT for peers again.
+///
+/// Two triggers: nothing is connected (a download must recover from a
+/// network switch or outage), or peers are connected but no piece has
+/// completed for [`STALLED_REFRESH`] (a stalled tail). Both are gated by the
+/// refresh interval, so trackers are never asked more often than the plain
+/// nothing-connected cadence was.
+fn refresh_due(
+    active: usize,
+    stalled: bool,
+    since_refresh: Duration,
+    refresh_interval: Duration,
+) -> bool {
+    since_refresh >= refresh_interval && (active == 0 || stalled)
+}
+
 /// Ask trackers and the DHT for fresh peers after a lull.
 pub(super) fn refresh_peers(
     pool: &PeerPool,
@@ -142,5 +177,57 @@ pub(super) fn refresh_peers(
     }
     for address in found {
         pool.add(address);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refresh_is_gated_by_the_interval() {
+        // Before the interval: never, however empty or stalled the pool is.
+        assert!(!refresh_due(
+            0,
+            true,
+            Duration::from_secs(10),
+            Duration::from_secs(30)
+        ));
+        assert!(refresh_due(
+            0,
+            false,
+            Duration::from_secs(30),
+            Duration::from_secs(30)
+        ));
+    }
+
+    #[test]
+    fn an_empty_pool_refreshes_without_a_stall_signal() {
+        assert!(refresh_due(
+            0,
+            false,
+            Duration::from_secs(60),
+            Duration::from_secs(30)
+        ));
+    }
+
+    #[test]
+    fn connected_peers_refresh_only_once_the_tail_stalls() {
+        // Peers connected and pieces completing: no announce, however long
+        // since the last one.
+        assert!(!refresh_due(
+            3,
+            false,
+            Duration::from_secs(600),
+            Duration::from_secs(30)
+        ));
+        // Peers connected but nothing completed for STALLED_REFRESH: the
+        // stalled-tail refresh kicks in on the same cadence.
+        assert!(refresh_due(
+            3,
+            true,
+            Duration::from_secs(60),
+            Duration::from_secs(30)
+        ));
     }
 }
