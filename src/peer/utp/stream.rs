@@ -52,6 +52,7 @@ pub struct UtpStream {
     /// driver so they keep counting against the advertised receive window.
     delivered: Arc<AtomicUsize>,
     shutdown: Arc<AtomicBool>,
+    abort: Arc<AtomicBool>,
     driver: Option<thread::JoinHandle<()>>,
     peer_addr: SocketAddr,
     local_addr: SocketAddr,
@@ -142,6 +143,7 @@ impl UtpStream {
         commands: SyncSender<Command>,
         delivered: Arc<AtomicUsize>,
         shutdown: Arc<AtomicBool>,
+        abort: Arc<AtomicBool>,
         driver: thread::JoinHandle<()>,
         peer_addr: SocketAddr,
         local_addr: SocketAddr,
@@ -154,6 +156,7 @@ impl UtpStream {
             pending_offset: 0,
             delivered,
             shutdown,
+            abort,
             driver: Some(driver),
             peer_addr,
             local_addr,
@@ -228,6 +231,7 @@ impl UtpStream {
             Arc::clone(&delivered),
         );
         let shutdown = driver.shutdown();
+        let abort = driver.abort_handle();
         let handle = thread::spawn(move || driver.run());
 
         Ok(UtpStream::new(
@@ -236,6 +240,7 @@ impl UtpStream {
             commands_tx,
             delivered,
             shutdown,
+            abort,
             handle,
             peer,
             local_addr,
@@ -278,6 +283,18 @@ impl UtpStream {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = timeout;
         Ok(())
+    }
+
+    /// Close the connection without waiting for queued writes to drain.
+    ///
+    /// Normal drop semantics keep sending and retransmitting until the peer
+    /// acknowledges everything, which can hold the socket and the driver
+    /// thread for the idle timeout. A connection that is being discarded
+    /// anyway — a raced connect attempt that lost, or a handshake that never
+    /// completed — does not need that delivery guarantee, so [`Self::abort`]
+    /// makes the next driver tick send a FIN and stop immediately.
+    pub fn abort(&self) {
+        self.abort.store(true, Ordering::Relaxed);
     }
 
     /// Current read timeout, copied out so the lock is not held while waiting.

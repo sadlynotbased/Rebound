@@ -191,6 +191,7 @@ fn accept_syn(
         Arc::clone(&delivered),
     );
     let shutdown = driver.shutdown();
+    let abort = driver.abort_handle();
     let handle = thread::spawn(move || driver.run());
     let stream = UtpStream::new(
         delivery_rx,
@@ -198,6 +199,7 @@ fn accept_syn(
         commands_tx,
         delivered,
         shutdown,
+        abort,
         handle,
         from,
         local_addr,

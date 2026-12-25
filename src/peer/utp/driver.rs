@@ -64,6 +64,12 @@ pub(super) struct Driver {
     buffered: usize,
     last_packet: Instant,
     shutdown: Arc<AtomicBool>,
+    /// Set to skip the drain wait at shutdown: the connection closes with a
+    /// FIN right away instead of waiting for queued data to be acknowledged.
+    /// Raced connect attempts that lose set this, so a losing stream frees
+    /// its socket and thread within one driver tick instead of the idle
+    /// timeout.
+    abort: Arc<AtomicBool>,
     eof: bool,
 }
 
@@ -184,6 +190,7 @@ impl Driver {
             buffered: 0,
             last_packet: Instant::now(),
             shutdown: Arc::new(AtomicBool::new(false)),
+            abort: Arc::new(AtomicBool::new(false)),
             eof: false,
         }
     }
@@ -193,10 +200,16 @@ impl Driver {
         Arc::clone(&self.shutdown)
     }
 
+    /// Handle the stream uses to skip the drain wait at shutdown.
+    pub(super) fn abort_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.abort)
+    }
+
     pub(super) fn run(mut self) {
         let mut buffer = [0u8; 65536];
         // Set when the owner asked to stop: the connection first drains its
-        // queued and unacknowledged data, then sends FIN.
+        // queued and unacknowledged data, then sends FIN. An abort (see
+        // `abort`) skips the wait and closes straight away.
         let mut drain_deadline: Option<Instant> = None;
         loop {
             if drain_deadline.is_none() && self.shutdown.load(Ordering::Relaxed) {
@@ -204,7 +217,10 @@ impl Driver {
                 drain_deadline = Some(Instant::now() + IDLE_TIMEOUT);
             }
             if let Some(deadline) = drain_deadline {
-                if self.drained() || Instant::now() >= deadline {
+                if self.drained()
+                    || self.abort.load(Ordering::Relaxed)
+                    || Instant::now() >= deadline
+                {
                     let _ = self.send_packet(PacketType::Fin, &[], true);
                     break;
                 }
