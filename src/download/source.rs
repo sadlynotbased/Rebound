@@ -574,9 +574,12 @@ fn run_source_inner(
                 .collect();
             if !fresh.is_empty() {
                 ui::message(&format!("local tracker: {}", fresh.join(", ")));
-                for address in announce_all(&fresh, &info_hash, &peer_id, port, left).peers {
-                    let _ = sender.send(address);
-                }
+                let route = |peers: Vec<SocketAddr>| {
+                    for address in peers {
+                        let _ = sender.send(address);
+                    }
+                };
+                announce_all_streaming(&fresh, &info_hash, &peer_id, port, left, &route);
             }
             let _ = fresh_tx.send(fresh);
         });
@@ -599,23 +602,31 @@ fn run_source_inner(
         let port = options.port;
         thread::spawn(move || {
             let _guard = DiscoveryGuard::new(&router);
-            let summary = announce_all(&trackers, &info_hash, &peer_id, port, 0);
-            for address in summary.peers.clone() {
-                let _ = sender.send(address);
-            }
+            // Each tracker's peers stream into the router as its response
+            // arrives, so the first tracker to answer feeds the metadata
+            // fetch while a slow one is still pending.
+            let route = |peers: Vec<SocketAddr>| {
+                for address in peers {
+                    let _ = sender.send(address);
+                }
+            };
+            let summary = announce_all_streaming(&trackers, &info_hash, &peer_id, port, 0, &route);
             settle_trackers(&summary, tracker_count);
         });
     } else if !tracker_list.is_empty() {
-        let summary = announce_all(
+        let route = |peers: Vec<SocketAddr>| {
+            for address in peers {
+                router.route(address);
+            }
+        };
+        let summary = announce_all_streaming(
             &tracker_list,
             &info_hash,
             &peer_id,
             options.port,
             initial_left,
+            &route,
         );
-        for address in summary.peers.clone() {
-            router.route(address);
-        }
         settle_trackers(&summary, tracker_list.len());
     }
 
@@ -797,12 +808,19 @@ fn peers_word(count: usize) -> String {
 }
 
 /// Announce to every tracker in parallel and collect the unique peers.
-pub(super) fn announce_all(
+///
+/// Each tracker runs on its own thread and reports through a channel, so
+/// responses are processed the moment they arrive: peers are handed to `route`
+/// (from the calling thread) while slower trackers are still pending, instead
+/// of after every announce has finished. A tracker that answers first can
+/// therefore feed the metadata fetch while a slow one is still timing out.
+pub(super) fn announce_all_streaming(
     trackers: &[String],
     info_hash: &[u8; 20],
     peer_id: &[u8; 20],
     port: u16,
     left: u64,
+    route: &dyn Fn(Vec<SocketAddr>),
 ) -> AnnounceSummary {
     let request = AnnounceRequest {
         info_hash: *info_hash,
@@ -814,43 +832,72 @@ pub(super) fn announce_all(
         event: Event::Started,
     };
 
+    let (results, receiver) = mpsc::channel::<(
+        String,
+        Result<tracker::AnnounceResponse, tracker::TrackerError>,
+    )>();
     let mut handles = Vec::with_capacity(trackers.len());
     for url in trackers {
         let url = url.clone();
         let request = request.clone();
+        let results = results.clone();
         handles.push(thread::spawn(move || {
             let result = tracker::announce(&url, &request);
-            (url, result)
+            let _ = results.send((url, result));
         }));
     }
+    drop(results);
 
     let mut peers = BTreeSet::new();
     let mut ok = 0usize;
-    for handle in handles {
-        match handle.join() {
-            Ok((url, Ok(response))) => {
+    let mut answered = 0usize;
+    for (url, result) in receiver {
+        answered += 1;
+        match result {
+            Ok(response) => {
                 ok += 1;
                 if debug_enabled() {
                     ui::message(&format!("  {url}: {} peer(s)", response.peers.len()));
                 }
+                route(response.peers.clone());
                 peers.extend(response.peers);
             }
-            Ok((url, Err(error))) => {
+            Err(error) => {
                 if debug_enabled() {
                     ui::message(&format!("  {url}: {error}"));
                 }
             }
-            Err(_) => {
-                if debug_enabled() {
-                    ui::message("  a tracker thread panicked");
-                }
-            }
         }
+    }
+    // A tracker thread that panicked never reported back; say so as before.
+    if answered < trackers.len() && debug_enabled() {
+        ui::message(&format!(
+            "  {} tracker thread(s) panicked",
+            trackers.len() - answered
+        ));
+    }
+    for handle in handles {
+        let _ = handle.join();
     }
     AnnounceSummary {
         peers: peers.into_iter().collect(),
         ok,
     }
+}
+
+/// Announce to every tracker in parallel and collect the unique peers.
+///
+/// Like [`announce_all_streaming`], but the peers are only available in the
+/// returned summary. Callers that want them routed as each tracker answers
+/// pass their own sink to [`announce_all_streaming`] instead.
+pub(super) fn announce_all(
+    trackers: &[String],
+    info_hash: &[u8; 20],
+    peer_id: &[u8; 20],
+    port: u16,
+    left: u64,
+) -> AnnounceSummary {
+    announce_all_streaming(trackers, info_hash, peer_id, port, left, &|_| {})
 }
 
 /// Fetch metadata from peers as discovery finds them; the first success wins.

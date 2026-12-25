@@ -154,3 +154,103 @@ fn scans_regular_files_recursively() {
 
     std::fs::remove_dir_all(&directory).unwrap();
 }
+
+/// A minimal HTTP tracker that answers one announce.
+///
+/// When `hold` is given, the server waits for it before closing the
+/// connection without responding, so the announce against it stays pending
+/// until the test releases the gate. The URL targets `127.0.0.1`, which the
+/// tracker client announces to without any DNS lookup.
+fn fake_tracker(
+    response: Option<Vec<u8>>,
+    hold: Option<mpsc::Receiver<()>>,
+) -> (String, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!(
+        "http://127.0.0.1:{}/announce",
+        listener.local_addr().unwrap().port()
+    );
+    let server = thread::spawn(move || {
+        let Ok((mut socket, _)) = listener.accept() else {
+            return;
+        };
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        // Drain the request first: closing with unread data would reset the
+        // connection before the client can read a response.
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 1024];
+        loop {
+            match socket.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(n) => {
+                    request.extend_from_slice(&buffer[..n]);
+                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        if let Some(hold) = hold {
+            // The gate closed: end the announce without a response.
+            if hold.recv().is_err() {
+                return;
+            }
+        }
+        if let Some(response) = response {
+            let _ = socket.write_all(&response);
+        }
+    });
+    (url, server)
+}
+
+/// An announce response body carrying one compact IPv4 peer.
+fn tracker_response_with_peer() -> Vec<u8> {
+    use crate::bencode::Value;
+
+    let mut peers = vec![127, 0, 0, 1];
+    peers.extend_from_slice(&6881u16.to_be_bytes());
+    let body = crate::bencode::encode_to_vec(&Value::dict([
+        ("interval", Value::int(1800)),
+        ("peers", Value::bytes(peers)),
+    ]));
+    let mut response =
+        format!("HTTP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+    response.extend_from_slice(&body);
+    response
+}
+
+#[test]
+fn announce_routes_peers_while_a_slow_tracker_is_pending() {
+    let (gate, held) = mpsc::channel::<()>();
+    let (fast_url, fast_server) = fake_tracker(Some(tracker_response_with_peer()), None);
+    let (slow_url, slow_server) = fake_tracker(None, Some(held));
+
+    let routed = Arc::new(Mutex::new(Vec::new()));
+    let sink = {
+        let routed = Arc::clone(&routed);
+        move |peers: Vec<SocketAddr>| routed.lock().unwrap().extend(peers)
+    };
+    let announce = thread::spawn(move || {
+        announce_all_streaming(&[fast_url, slow_url], &[7; 20], &[7; 20], 6881, 0, &sink)
+    });
+
+    // The fast tracker's peers must be routed while the slow tracker has not
+    // answered yet; a join-all announce would only route them at the very end.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while routed.lock().unwrap().is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "peers were not routed before the slow tracker answered"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    drop(gate);
+    let summary = announce.join().unwrap();
+    assert_eq!(summary.ok, 1);
+    assert_eq!(summary.peers, vec![peer_address(6881)]);
+    fast_server.join().unwrap();
+    slow_server.join().unwrap();
+}
