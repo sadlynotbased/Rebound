@@ -2,7 +2,11 @@
 //!
 //! Rebound uses at most 75% of what is free: memory, CPUs and file
 //! descriptors. The peer limit is the largest connection count that fits
-//! inside that budget.
+//! inside that budget. Each connection is one socket descriptor (uTP
+//! connections share one), so on a typical desktop the CPU budget binds
+//! first and the limit lands near what mainstream clients allow by
+//! default, while a small VPS is bounded by its memory or descriptor
+//! budget just as before.
 
 use std::fs;
 
@@ -24,14 +28,27 @@ pub struct Budget {
 }
 
 /// Estimated memory per peer connection (buffers plus thread stack).
+///
+/// A connection keeps at most 128 blocks of 16 KiB in flight (the per-peer
+/// request window is 2 MiB, shared across the pieces it is downloading)
+/// plus its job bookkeeping, kernel socket buffers and a mostly-idle thread
+/// stack. Torrents with pieces far above 2 MiB allocate one whole-piece
+/// buffer per claimed piece and can exceed this estimate; staying at 4 MiB
+/// keeps the budget honest for those without starving ordinary torrents.
 pub const PEER_MEMORY: u64 = 4 * 1024 * 1024;
 /// File descriptors used by one peer connection.
-const FDS_PER_PEER: u64 = 2;
+///
+/// One connection is one socket at our end, whether we dialled it or
+/// accepted it: the far end's descriptor belongs to the peer. uTP
+/// connections share the listener's single UDP socket, so they cost even
+/// less. The listener sockets themselves, the DHT sockets, stdio and the
+/// output files are covered by [`RESERVED_FDS`].
+const FDS_PER_PEER: u64 = 1;
 /// Descriptors kept for the output files, sockets and the runtime.
 const RESERVED_FDS: u64 = 64;
 /// Peer connections one CPU budget unit can supervise. Peer threads are
 /// almost always blocked on I/O, so many connections per core is fine.
-const PEERS_PER_CPU: usize = 32;
+const PEERS_PER_CPU: usize = 48;
 const MAX_PEERS: usize = 500;
 
 impl Resources {
