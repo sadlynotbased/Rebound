@@ -127,24 +127,73 @@ fn connect_inner(
     peer_id: &[u8; 20],
     timeout: Duration,
 ) -> io::Result<(PeerStream, handshake::Handshake)> {
-    // Try MSE first: peers that do not support it drop the connection
-    // quickly, while peers that require encryption would stall a plaintext
-    // attempt until its timeout.
-    let mse_timeout = timeout.min(Duration::from_secs(8));
-    if let Ok(pair) = connect_encrypted(address, info_hash, info_hash_v2, peer_id, mse_timeout) {
-        return Ok(pair);
+    // The transports are raced, not tried in series: a peer that only speaks
+    // uTP would otherwise pay the full plain and MSE timeouts before a single
+    // byte of metadata or piece data could flow. The race keeps the three
+    // transports of the old serial order (MSE, plain, uTP), so a
+    // require-encryption peer is not stalled behind a plaintext attempt and
+    // vice versa. `race_attempts` returns `None` when it cannot start the
+    // threads, in which case we fall back to the serial order.
+    let deadline = Instant::now() + timeout;
+    let attempts: Vec<(&'static str, Attempt)> = vec![
+        (
+            "mse",
+            Box::new({
+                let info_hash = *info_hash;
+                let info_hash_v2 = info_hash_v2.copied();
+                let peer_id = *peer_id;
+                move || {
+                    // The MSE cap is a bound, not the budget: a short caller
+                    // budget shortens the attempt with it.
+                    connect_encrypted(
+                        address,
+                        &info_hash,
+                        info_hash_v2.as_ref(),
+                        &peer_id,
+                        timeout.min(MSE_TIMEOUT_CAP),
+                    )
+                }
+            }),
+        ),
+        (
+            "plain",
+            Box::new({
+                let info_hash = *info_hash;
+                let info_hash_v2 = info_hash_v2.copied();
+                let peer_id = *peer_id;
+                move || {
+                    connect_plain(
+                        address,
+                        &info_hash,
+                        info_hash_v2.as_ref(),
+                        &peer_id,
+                        timeout,
+                    )
+                }
+            }),
+        ),
+        (
+            "utp",
+            Box::new({
+                let info_hash = *info_hash;
+                let info_hash_v2 = info_hash_v2.copied();
+                let peer_id = *peer_id;
+                move || {
+                    connect_utp(
+                        address,
+                        &info_hash,
+                        info_hash_v2.as_ref(),
+                        &peer_id,
+                        timeout.min(UTP_TIMEOUT_CAP),
+                    )
+                }
+            }),
+        ),
+    ];
+    match race_attempts(deadline, attempts) {
+        Some(result) => result,
+        None => connect_serial(address, info_hash, info_hash_v2, peer_id, timeout),
     }
-    if let Ok(pair) = connect_plain(address, info_hash, info_hash_v2, peer_id, timeout) {
-        return Ok(pair);
-    }
-    // Some peers only speak uTP.
-    connect_utp(
-        address,
-        info_hash,
-        info_hash_v2,
-        peer_id,
-        timeout.min(Duration::from_secs(10)),
-    )
 }
 
 /// Upper bound on one MSE attempt inside the race.
@@ -274,6 +323,39 @@ fn discard(stream: PeerStream) {
     drop(stream);
 }
 
+/// The original serial order, kept as the fallback when racing cannot start.
+fn connect_serial(
+    address: SocketAddr,
+    info_hash: &[u8; 20],
+    info_hash_v2: Option<&[u8; 32]>,
+    peer_id: &[u8; 20],
+    timeout: Duration,
+) -> io::Result<(PeerStream, handshake::Handshake)> {
+    // Try MSE first: peers that do not support it drop the connection
+    // quickly, while peers that require encryption would stall a plaintext
+    // attempt until its timeout.
+    if let Ok(pair) = connect_encrypted(
+        address,
+        info_hash,
+        info_hash_v2,
+        peer_id,
+        timeout.min(MSE_TIMEOUT_CAP),
+    ) {
+        return Ok(pair);
+    }
+    if let Ok(pair) = connect_plain(address, info_hash, info_hash_v2, peer_id, timeout) {
+        return Ok(pair);
+    }
+    // Some peers only speak uTP.
+    connect_utp(
+        address,
+        info_hash,
+        info_hash_v2,
+        peer_id,
+        timeout.min(UTP_TIMEOUT_CAP),
+    )
+}
+
 /// Send the handshake, choosing the v2 form when a full hash is known.
 fn write_handshake<W: Write>(
     stream: &mut W,
@@ -306,10 +388,31 @@ fn connect_utp(
     peer_id: &[u8; 20],
     timeout: Duration,
 ) -> io::Result<(PeerStream, handshake::Handshake)> {
+    let started = Instant::now();
     let mut stream = utp::UtpStream::connect(address, timeout)?;
-    write_handshake(&mut stream, info_hash, info_hash_v2, peer_id)?;
-    let handshake = read_handshake(&mut stream, info_hash, info_hash_v2)?;
-    Ok((PeerStream::Utp(stream), handshake))
+    // The driver owns the transport, so the handshake exchange after the SYN
+    // needs its own bound: give it whatever budget is left, and take it back
+    // before returning so the caller chooses the read timeout it wants.
+    let deadline = started + timeout;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        stream.abort();
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "uTP handshake timed out",
+        ));
+    }
+    stream.set_read_timeout(Some(remaining))?;
+    let exchanged = write_handshake(&mut stream, info_hash, info_hash_v2, peer_id)
+        .and_then(|()| read_handshake(&mut stream, info_hash, info_hash_v2));
+    if let Err(error) = exchanged {
+        // The handshake never completed, so the connection has no data worth
+        // draining: skip the graceful wait and free the socket now.
+        stream.abort();
+        return Err(error);
+    }
+    let _ = stream.set_read_timeout(None);
+    Ok((PeerStream::Utp(stream), exchanged.unwrap()))
 }
 
 fn connect_plain(
