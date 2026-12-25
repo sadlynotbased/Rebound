@@ -1,5 +1,80 @@
 use super::*;
 
+/// Bind `port` on all interfaces for incoming peer connections.
+///
+/// `SO_REUSEADDR` is set first (via the same libc that the standard
+/// library already links): a listener that just served connections holds
+/// TIME_WAIT sockets on its own port for up to a minute, and a plain
+/// bind would fail with "address already in use" until they expire —
+/// restarting a seeder right after its connections close would
+/// otherwise leave it unreachable for a minute.
+#[cfg(unix)]
+fn bind_listener(port: u16) -> io::Result<TcpListener> {
+    use std::os::unix::io::FromRawFd;
+
+    #[repr(C)]
+    struct SockAddrIn {
+        family: u16,
+        port: u16,
+        address: u32,
+        zero: [u8; 8],
+    }
+    use std::ffi::{c_int, c_void};
+    extern "C" {
+        fn socket(domain: c_int, kind: c_int, protocol: c_int) -> c_int;
+        fn setsockopt(
+            fd: c_int,
+            level: c_int,
+            name: c_int,
+            value: *const c_void,
+            length: u32,
+        ) -> c_int;
+        fn bind(fd: c_int, address: *const c_void, length: u32) -> c_int;
+        fn listen(fd: c_int, backlog: c_int) -> c_int;
+        fn close(fd: c_int) -> c_int;
+    }
+    const AF_INET: c_int = 2;
+    const SOCK_STREAM: c_int = 1;
+    const SOL_SOCKET: c_int = 1;
+    const SO_REUSEADDR: c_int = 2;
+
+    let fd = unsafe { socket(AF_INET, SOCK_STREAM, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let one: c_int = 1;
+    let reuse_ok = unsafe {
+        setsockopt(
+            fd,
+            SOL_SOCKET,
+            SO_REUSEADDR,
+            &one as *const c_int as *const c_void,
+            4,
+        )
+    } == 0;
+    let address = SockAddrIn {
+        family: AF_INET as u16,
+        port: port.to_be(),
+        address: 0, // INADDR_ANY: all interfaces.
+        zero: [0; 8],
+    };
+    let bound = unsafe { bind(fd, &address as *const SockAddrIn as *const c_void, 16) } == 0;
+    let listened = unsafe { listen(fd, 128) } == 0;
+    if !(bound && listened && reuse_ok) {
+        let error = io::Error::last_os_error();
+        unsafe { close(fd) };
+        return Err(error);
+    }
+    // SAFETY: `fd` is a listening TCP socket we just created and own.
+    Ok(unsafe { TcpListener::from_raw_fd(fd) })
+}
+
+/// Plain bind for platforms without the unix socket API path.
+#[cfg(not(unix))]
+fn bind_listener(port: u16) -> io::Result<TcpListener> {
+    TcpListener::bind(("0.0.0.0", port))
+}
+
 /// Accept incoming peer connections and serve them.
 pub(super) fn spawn_listener(
     port: u16,
@@ -9,7 +84,7 @@ pub(super) fn spawn_listener(
     peer_id: [u8; 20],
     duplicates: Arc<DuplicateGuard>,
 ) -> io::Result<()> {
-    let listener = TcpListener::bind(("0.0.0.0", port))?;
+    let listener = bind_listener(port)?;
     listener.set_nonblocking(true)?;
     {
         let shared = Arc::clone(&shared);
