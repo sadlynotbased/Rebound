@@ -35,63 +35,51 @@ pub fn find_peers_streaming(
     }
 
     let mut queried: HashSet<SocketAddr> = HashSet::new();
-    let mut pending: HashMap<u32, SocketAddr> = HashMap::new();
+    let mut outstanding = Outstanding::default();
     let mut reported = 0usize;
     // The query budget and overall deadline match the round-based lookup this
-    // replaces (MAX_ROUNDS rounds of ALPHA queries, one timeout each).
-    let max_queries = MAX_ROUNDS * ALPHA;
+    // replaces (MAX_ROUNDS rounds of one concurrency window each).
+    let max_queries = MAX_ROUNDS * LOOKUP_CONCURRENCY;
     let deadline = Instant::now() + config.timeout * MAX_ROUNDS as u32;
-    // Queries are paced so a lookup does not blast the network: the DHT
-    // answers best to clients that ask steadily instead of in bursts.
-    let pace = Duration::from_millis(100);
-    let mut last_fire = Instant::now()
-        .checked_sub(pace)
-        .unwrap_or_else(Instant::now);
 
     while Instant::now() < deadline {
         if session.found_peers.len() >= ENOUGH_PEERS {
             break;
         }
-        let can_fire = queried.len() < max_queries && last_fire.elapsed() >= pace;
-        let candidates = if can_fire {
-            // Bootstrap addresses first (their ids are not known yet), then
-            // the known nodes closest to the target.
-            lookup_candidates(&session, &bootstrap, &queried, info_hash)
-        } else {
-            Vec::new()
-        };
-        if !candidates.is_empty() {
-            last_fire = Instant::now();
-            for address in candidates {
-                queried.insert(address);
-                let transaction = session.next_transaction();
-                let id = session.id_for(address).to_vec();
-                let Some(socket) = session.socket_for(address) else {
-                    continue;
-                };
-                let mut args = vec![
-                    ("id", Value::bytes(id)),
-                    ("info_hash", Value::bytes(info_hash.to_vec())),
-                ];
-                if config.scrape {
-                    args.push(("scrape", Value::int(1)));
-                }
-                send_query(socket, address, transaction, "get_peers", args)?;
-                pending.insert(transaction, address);
+        outstanding.expire(config.timeout);
+        // Keep the concurrency window full: the closest unqueried candidates
+        // replace each answered (or expired) query immediately, so the walk
+        // moves at the network's own pace instead of waiting out paced rounds.
+        while outstanding.len() < LOOKUP_CONCURRENCY && queried.len() < max_queries {
+            let candidates = lookup_candidates(&session, &bootstrap, &queried, info_hash);
+            if candidates.is_empty() {
+                break;
             }
-        } else if pending.is_empty() && (queried.len() >= max_queries || can_fire) {
-            // Nothing in flight and, at this pace, nothing left to ask: the
-            // lookup is as wide as this swarm's corner of the DHT gets.
+            for address in candidates {
+                if outstanding.len() >= LOOKUP_CONCURRENCY || queried.len() >= max_queries {
+                    break;
+                }
+                queried.insert(address);
+                if let Some(transaction) =
+                    fire_get_peers(&mut session, address, info_hash, config.scrape)?
+                {
+                    outstanding.insert(transaction, address);
+                }
+            }
+        }
+        if outstanding.is_empty() {
+            // Nothing in flight and nothing left to ask: the lookup is as
+            // wide as this swarm's corner of the DHT gets.
             break;
         }
 
         // Wait one slice for the next response, then fire the candidates it
         // brought. Queries pipeline after responses instead of waiting out a
-        // whole round whenever one node is a straggler, and pending queries
-        // stay alive until they are answered, so a slow node's peer list is
-        // not thrown away.
+        // whole round whenever one node is a straggler, and a query that
+        // stays unanswered expires instead of holding its slot to the end,
+        // so dead nodes cannot stretch the walk to the full deadline.
         let remaining = deadline.saturating_duration_since(Instant::now());
-        session.receive(&mut pending, remaining.min(config.timeout))?;
+        session.receive(&mut outstanding.pending, remaining.min(config.timeout))?;
         // Stream peers as they arrive: a caller that connects immediately
         // does not wait for the lookup to end.
         if session.found_peers.len() > reported {
@@ -166,30 +154,33 @@ pub(super) fn lookup_item<T>(
     }
 
     let mut queried: HashSet<SocketAddr> = HashSet::new();
-    let mut pending: HashMap<u32, SocketAddr> = HashMap::new();
-    for _ in 0..MAX_ROUNDS {
-        let candidates = lookup_candidates(&session, &bootstrap, &queried, target);
-        if candidates.is_empty() {
+    let mut outstanding = Outstanding::default();
+    let max_queries = MAX_ROUNDS * LOOKUP_CONCURRENCY;
+    let deadline = Instant::now() + config.timeout * MAX_ROUNDS as u32;
+    while Instant::now() < deadline {
+        outstanding.expire(config.timeout);
+        while outstanding.len() < LOOKUP_CONCURRENCY && queried.len() < max_queries {
+            let candidates = lookup_candidates(&session, &bootstrap, &queried, target);
+            if candidates.is_empty() {
+                break;
+            }
+            for address in candidates {
+                if outstanding.len() >= LOOKUP_CONCURRENCY || queried.len() >= max_queries {
+                    break;
+                }
+                queried.insert(address);
+                if let Some(transaction) = fire_get(&mut session, address, target, since, topic)? {
+                    outstanding.insert(transaction, address);
+                }
+            }
+        }
+        if outstanding.is_empty() {
             break;
         }
-        for address in candidates {
-            queried.insert(address);
-            let transaction = session.next_transaction();
-            let id = session.id_for(address).to_vec();
-            let Some(socket) = session.socket_for(address) else {
-                continue;
-            };
-            let mut args = vec![
-                ("id", Value::bytes(id)),
-                ("target", Value::bytes(target.to_vec())),
-            ];
-            if let Some(since) = since {
-                args.push(("seq", Value::int(since)));
-            }
-            send_topic_query(socket, address, transaction, "get", args, topic)?;
-            pending.insert(transaction, address);
-        }
-        drain(&mut session, &mut pending, config.timeout)?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        session.receive(&mut outstanding.pending, remaining.min(config.timeout))?;
+        // The first acceptable value ends the lookup at once, without
+        // waiting for the rest of the round to answer.
         if let Some(value) = found(&session) {
             return Ok(Some(value));
         }

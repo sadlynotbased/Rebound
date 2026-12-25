@@ -273,6 +273,28 @@ fn streaming_lookup_reports_peers_as_they_arrive() {
 }
 
 #[test]
+fn an_unresponsive_bootstrap_does_not_stall_the_lookup() {
+    // A bootstrap that never answers must not hold its pending query until
+    // the lookup deadline: the query expires and the lookup ends right
+    // after, instead of waiting out MAX_ROUNDS timeouts.
+    let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let server_address = server.local_addr().unwrap();
+
+    let config = Config {
+        bootstrap: vec![server_address.to_string()],
+        timeout: Duration::from_millis(200),
+        announce_port: 0,
+        scrape: false,
+        external_ip: None,
+    };
+    let started = Instant::now();
+    let lookup = find_peers(&[4u8; 20], &config).unwrap();
+    assert!(started.elapsed() < config.timeout * 4);
+    assert!(lookup.peers.is_empty());
+    assert!(!lookup.announced);
+}
+
+#[test]
 fn find_peers_is_the_non_streaming_case() {
     let server = UdpSocket::bind("127.0.0.1:0").unwrap();
     let server_address = server.local_addr().unwrap();
