@@ -237,19 +237,35 @@ fn race_attempts(
         let sender = sender.clone();
         let spawned_attempt = thread::Builder::new()
             .name(format!("peer-connect-{name}"))
-            .spawn(move || match attempt() {
-                Ok(pair) => {
-                    if let Err(send_error) = sender.send((name, Ok(pair))) {
-                        // The race is already decided: close the leftover
-                        // connection instead of keeping it half-alive. The
-                        // message comes back in the error.
-                        if let Ok(pair) = send_error.0 .1 {
-                            discard(pair.0);
+            .spawn(move || {
+                // A panic inside an attempt must not just unwind away: it
+                // would leave the race waiting on a transport that silently
+                // vanished. Report it as the attempt's error instead.
+                let attempt = std::panic::AssertUnwindSafe(attempt);
+                let result = std::panic::catch_unwind(attempt).unwrap_or_else(|panic| {
+                    let message = panic
+                        .downcast_ref::<&str>()
+                        .map(|message| message.to_string())
+                        .or_else(|| panic.downcast_ref::<String>().cloned())
+                        .unwrap_or_else(|| "unknown panic".to_string());
+                    Err(io::Error::other(format!(
+                        "transport attempt panicked: {message}"
+                    )))
+                });
+                match result {
+                    Ok(pair) => {
+                        if let Err(send_error) = sender.send((name, Ok(pair))) {
+                            // The race is already decided: close the leftover
+                            // connection instead of keeping it half-alive. The
+                            // message comes back in the error.
+                            if let Ok(pair) = send_error.0 .1 {
+                                discard(pair.0);
+                            }
                         }
                     }
-                }
-                Err(error) => {
-                    let _ = sender.send((name, Err(error)));
+                    Err(error) => {
+                        let _ = sender.send((name, Err(error)));
+                    }
                 }
             });
         if let Ok(handle) = spawned_attempt {
