@@ -158,3 +158,149 @@ fn race_fails_at_once_when_the_deadline_has_passed() {
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
 }
 
+/// A minimal uTP endpoint for loopback tests.
+///
+/// It answers a SYN with STATE, acknowledges every DATA packet and, if
+/// `payload` is given, delivers it once as a DATA packet before going
+/// quiet. It stops on a FIN or when `stop` is set.
+fn fake_utp_peer(
+    payload: Option<Vec<u8>>,
+    stop: Arc<AtomicBool>,
+) -> (SocketAddr, thread::JoinHandle<()>) {
+    use crate::peer::utp::{Packet, PacketType};
+
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let address = socket.local_addr().unwrap();
+    let handle = thread::spawn(move || {
+        let _ = socket.set_read_timeout(Some(Duration::from_millis(200)));
+        let mut buffer = [0u8; 2048];
+        let mut payload = payload;
+        while !stop.load(Ordering::Relaxed) {
+            let Ok((size, from)) = socket.recv_from(&mut buffer) else {
+                continue;
+            };
+            let Some(packet) = Packet::decode(&buffer[..size]) else {
+                continue;
+            };
+            match packet.kind {
+                PacketType::Syn => {
+                    let state = Packet {
+                        kind: PacketType::State,
+                        connection_id: packet.connection_id,
+                        timestamp: 0,
+                        timestamp_difference: 0,
+                        window: 64 * 1024,
+                        seq: 7,
+                        ack: packet.seq,
+                        sack: None,
+                        payload: Vec::new(),
+                    };
+                    let _ = socket.send_to(&state.encode(), from);
+                }
+                PacketType::Data => {
+                    // Replies carry the connection id the SYN announced.
+                    let id = packet.connection_id.wrapping_sub(1);
+                    let ack = Packet {
+                        kind: PacketType::State,
+                        connection_id: id,
+                        timestamp: 0,
+                        timestamp_difference: 0,
+                        window: 64 * 1024,
+                        seq: 7,
+                        ack: packet.seq,
+                        sack: None,
+                        payload: Vec::new(),
+                    };
+                    let _ = socket.send_to(&ack.encode(), from);
+                    if let Some(bytes) = payload.take() {
+                        let data = Packet {
+                            kind: PacketType::Data,
+                            connection_id: id,
+                            timestamp: 0,
+                            timestamp_difference: 0,
+                            window: 64 * 1024,
+                            seq: 7,
+                            ack: packet.seq,
+                            sack: None,
+                            payload: bytes,
+                        };
+                        let _ = socket.send_to(&data.encode(), from);
+                    }
+                }
+                PacketType::Fin => break,
+                _ => {}
+            }
+        }
+    });
+    (address, handle)
+}
+
+/// The handshake exchange after the uTP SYN must be bounded by the attempt
+/// budget: a peer that connects but never completes the handshake cannot
+/// hold the attempt (and its socket) until the driver's idle timeout.
+#[test]
+fn utp_handshake_exchange_is_bounded_by_the_attempt_budget() {
+    let stop = Arc::new(AtomicBool::new(false));
+    let (address, peer) = fake_utp_peer(None, Arc::clone(&stop));
+    let started = Instant::now();
+    let result = connect_utp(
+        address,
+        &[0u8; 20],
+        None,
+        &[b'C'; 20],
+        Duration::from_secs(1),
+    );
+    assert!(result.is_err(), "a silent peer must fail the handshake");
+    let error = match result {
+        Err(error) => error,
+        Ok(_) => panic!("a silent peer must fail the handshake"),
+    };
+    assert!(
+        matches!(
+            error.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        ),
+        "the failure must be a timeout, not a hang"
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(2500),
+        "the uTP attempt must end within its budget"
+    );
+    stop.store(true, Ordering::Relaxed);
+    peer.join().unwrap();
+}
+
+/// A read timeout set on a [`PeerStream`] reaches a uTP stream too, so the
+/// exchange timeouts callers apply also protect uTP-only peers.
+#[test]
+fn peer_stream_read_timeout_reaches_utp() {
+    use std::io::Read as _;
+
+    let info_hash = [4u8; 20];
+    let mut reply = Vec::new();
+    handshake::write(&mut reply, &info_hash, &[b'S'; 20], true, false).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (address, peer) = fake_utp_peer(Some(reply), Arc::clone(&stop));
+
+    let (mut stream, received) = connect_utp(
+        address,
+        &info_hash,
+        None,
+        &[b'C'; 20],
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    assert_eq!(received.peer_id, [b'S'; 20]);
+
+    // The fake peer goes quiet after its handshake: the timeout set through
+    // PeerStream must apply to the uTP read instead of blocking forever.
+    stream
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let started = Instant::now();
+    let error = stream.read(&mut [0u8; 1]).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    stop.store(true, Ordering::Relaxed);
+    peer.join().unwrap();
+}
