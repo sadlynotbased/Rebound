@@ -211,10 +211,28 @@ const UTP_TIMEOUT_CAP: Duration = Duration::from_secs(10);
 /// stream or the error that stopped it.
 type Attempt = Box<dyn FnOnce() -> io::Result<(PeerStream, handshake::Handshake)> + Send>;
 
+/// Staggered starts inside the connect race.
+///
+/// Plain TCP is tried first: it is what fast transfers want to end up on
+/// (uTP's LEDBAT deliberately throttles below TCP, and MSE only matters
+/// for peers that refuse plaintext). An MSE probe starts after a short
+/// grace, and uTP only after plain has had a fair chance to fail — a peer
+/// that speaks neither will simply not answer plain in time, which is
+/// exactly when the fallback matters.
+fn attempt_start_delay(name: &str) -> Duration {
+    match name {
+        "plain" => Duration::ZERO,
+        "mse" => Duration::from_millis(750),
+        "utp" => Duration::from_secs(2),
+        _ => Duration::ZERO,
+    }
+}
+
 /// Run `attempts` concurrently and keep the first successful handshake.
 ///
-/// Every attempt runs on its own thread, so each transport gets its whole
-/// budget at the same time instead of serialising three timeouts. The race is
+/// Every attempt runs on its own thread after [`attempt_start_delay`] for
+/// its transport, so each transport gets its whole budget at the same time
+/// instead of serialising three timeouts. The race is
 /// bounded to the transports listed here — at most two TCP sockets and one
 /// UDP socket per address — and each attempt ends within its own budget: its
 /// socket read timeouts expire, its uTP handshake read deadline fires (see
@@ -235,9 +253,13 @@ fn race_attempts(
     let mut spawned = 0usize;
     for (name, attempt) in attempts {
         let sender = sender.clone();
+        let delay = attempt_start_delay(name);
         let spawned_attempt = thread::Builder::new()
             .name(format!("peer-connect-{name}"))
             .spawn(move || {
+                if !delay.is_zero() {
+                    thread::sleep(delay);
+                }
                 // A panic inside an attempt must not just unwind away: it
                 // would leave the race waiting on a transport that silently
                 // vanished. Report it as the attempt's error instead.
