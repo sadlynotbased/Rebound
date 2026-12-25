@@ -470,6 +470,28 @@ mod tests {
         }
     }
 
+    /// Give `piece` a duplicate-admission entry with `downloaders` recorded
+    /// downloaders, last admitted `age` ago.
+    fn admitted_downloaders(shared: &Shared, piece: u32, downloaders: u32, age: Duration) {
+        let at = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
+        dup_claims().lock().unwrap().insert(
+            claim_key(shared, piece),
+            DupTrack {
+                downloaders,
+                dup_at: at,
+            },
+        );
+    }
+
+    /// The admission entry recorded for `piece`, if any.
+    fn admission_of(shared: &Shared, piece: u32) -> Option<DupTrack> {
+        dup_claims()
+            .lock()
+            .unwrap()
+            .get(&claim_key(shared, piece))
+            .copied()
+    }
+
     #[test]
     fn a_claim_is_tracked_and_leaves_the_queue() {
         let flags = [false; 8];
@@ -497,14 +519,87 @@ mod tests {
             claim_piece(&shared, Some(&peer_has), None, None),
             Claim::Piece(5)
         ));
-        // Claiming refreshed the timestamp, so the piece is fresh again.
-        let refreshed = shared
+        // The duplicate claim keeps the piece's own progress evidence: a
+        // duplicate that has heard nothing must not make the (stalled)
+        // holder look freshly claimed, so the piece stays stale for the
+        // next idle peer and the admission cap decides who joins it.
+        let track = shared
             .stale_claims()
             .into_iter()
             .find(|&(piece, _)| piece == 5)
             .unwrap()
             .1;
-        assert!(refreshed.last_block.elapsed() < Duration::from_secs(1));
+        assert!(track.last_block.elapsed() > Duration::from_secs(25));
+        // The duplicate is one admitted downloader, counted against the cap.
+        let admission = admission_of(&shared, 5).expect("duplicate admission recorded");
+        assert_eq!(admission.downloaders, 1);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_piece_at_the_downloader_cap_is_not_duplicated_again() {
+        let flags = [false; 8];
+        let (shared, directory) = shared_for(&flags, None, Vec::new());
+        claimed_ago(&shared, &[3], Duration::from_secs(30));
+        admitted_downloaders(&shared, 3, MAX_PIECE_DOWNLOADERS, Duration::from_secs(1));
+        // The only stale piece already has its fill of downloaders: the
+        // idle peer waits instead of piling on.
+        assert!(matches!(
+            claim_piece(&shared, None, None, None),
+            Claim::Done
+        ));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn an_expired_admission_history_opens_the_cap_again() {
+        let flags = [false; 8];
+        let (shared, directory) = shared_for(&flags, None, Vec::new());
+        claimed_ago(&shared, &[3], Duration::from_secs(30));
+        admitted_downloaders(
+            &shared,
+            3,
+            MAX_PIECE_DOWNLOADERS,
+            DUP_LIFETIME + Duration::from_secs(1),
+        );
+        // No downloader has been admitted within DUP_LIFETIME: every one of
+        // them has completed or been reclaimed by then, so the entry counts
+        // as one unknown downloader and the piece is claimable again.
+        assert!(matches!(
+            claim_piece(&shared, None, None, None),
+            Claim::Piece(3)
+        ));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn duplicates_spread_to_the_next_stalest_piece_once_one_is_capped() {
+        let flags = [false; 8];
+        let (shared, directory) = shared_for(&flags, None, Vec::new());
+        claimed_ago(&shared, &[3, 4], Duration::from_secs(30));
+        admitted_downloaders(&shared, 3, MAX_PIECE_DOWNLOADERS, Duration::from_secs(1));
+        // Piece 3 is the (equally) stalest but capped; piece 4 gets the
+        // idle peer instead.
+        assert!(matches!(
+            claim_piece(&shared, None, None, None),
+            Claim::Piece(4)
+        ));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_requeued_piece_frees_its_downloader_slot() {
+        let flags = [false; 8];
+        let (shared, directory) = shared_for(&flags, None, vec![2]);
+        assert!(matches!(
+            claim_piece(&shared, None, None, None),
+            Claim::Piece(2)
+        ));
+        assert_eq!(admission_of(&shared, 2).unwrap().downloaders, 1);
+        // The downloader gives the piece up: the slot is freed and the
+        // entry goes entirely, so the next claim starts fresh.
+        shared.requeue(2);
+        assert!(admission_of(&shared, 2).is_none());
         std::fs::remove_dir_all(directory).unwrap();
     }
 
