@@ -176,3 +176,187 @@ fn rejects_metadata_with_wrong_hash() {
     ));
     server.join().unwrap();
 }
+
+/// A data message for `piece`, bencoded header plus the piece bytes.
+fn data_message(info: &[u8], id: u8, piece: u32) -> wire::Message {
+    let begin = piece as usize * METADATA_PIECE_SIZE;
+    let end = (begin + METADATA_PIECE_SIZE).min(info.len());
+    let mut payload = bencode::encode_to_vec(&Value::dict([
+        ("msg_type", Value::int(1)),
+        ("piece", Value::int(piece as i64)),
+        ("total_size", Value::int(info.len() as i64)),
+    ]));
+    payload.extend_from_slice(&info[begin..end]);
+    wire::Message::Extended { id, payload }
+}
+
+#[test]
+fn pipelines_every_request_before_the_first_answer() {
+    // An info dictionary spanning six 16 KiB pieces. A requester that asks
+    // one piece at a time would wait for each answer; the pipelined fetch
+    // asks for all of them up front and assembles them in whatever order
+    // they arrive.
+    let info = bencode::encode_to_vec(&Value::dict([
+        ("name", Value::text("pipe.bin")),
+        ("piece length", Value::int(16384)),
+        ("pieces", Value::bytes(vec![0x11; 20])),
+        ("length", Value::int(40_000)),
+        ("comment", Value::bytes(vec![b'y'; 100_000])),
+    ]));
+    assert!(info.len() > METADATA_PIECE_SIZE * 5);
+    let info_hash = sha1::sha1(&info);
+    let piece_count = info.len().div_ceil(METADATA_PIECE_SIZE);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server_info = info.clone();
+    let server = thread::spawn(move || {
+        let mut socket = accept_plaintext(&listener);
+        let _ = handshake::read(&mut socket, &info_hash).unwrap();
+        handshake::write(&mut socket, &info_hash, &[b'F'; 20], true, false).unwrap();
+        let _ = wire::read_message(&mut socket).unwrap().unwrap();
+        let payload = bencode::encode_to_vec(&Value::dict([
+            ("m", Value::dict([("ut_metadata", Value::int(2))])),
+            ("metadata_size", Value::int(server_info.len() as i64)),
+        ]));
+        wire::write_message(&mut socket, &wire::Message::Extended { id: 0, payload }).unwrap();
+
+        // Read every request before answering any: this only completes when
+        // the client has pipelined the whole stream, not one piece at a time.
+        let mut asked = Vec::new();
+        while asked.len() < piece_count {
+            let message = wire::read_message(&mut socket).unwrap().unwrap();
+            let wire::Message::Extended { id: 2, payload } = message else {
+                panic!("expected ut_metadata request, got {message:?}");
+            };
+            let extension::MetadataMessage::Request { piece } =
+                extension::decode_metadata_message(&payload).unwrap()
+            else {
+                panic!("expected metadata request");
+            };
+            asked.push(piece);
+        }
+        // Answer in reverse to prove pieces are assembled out of order.
+        for piece in (0..piece_count as u32).rev() {
+            wire::write_message(&mut socket, &data_message(&server_info, 1, piece)).unwrap();
+        }
+    });
+
+    let mut stream =
+        crate::peer::connect(address, &info_hash, &[b'A'; 20], Duration::from_secs(5)).unwrap();
+    let fetched = fetch(&mut stream, &info_hash).unwrap();
+    assert_eq!(fetched, info);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_rejected_piece_is_requested_again() {
+    let info = bencode::encode_to_vec(&Value::dict([
+        ("name", Value::text("retry.bin")),
+        ("piece length", Value::int(16384)),
+        ("pieces", Value::bytes(vec![0x13; 20])),
+        ("length", Value::int(40_000)),
+    ]));
+    let info_hash = sha1::sha1(&info);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server_info = info.clone();
+    let server = thread::spawn(move || {
+        let mut socket = accept_plaintext(&listener);
+        let _ = handshake::read(&mut socket, &info_hash).unwrap();
+        handshake::write(&mut socket, &info_hash, &[b'F'; 20], true, false).unwrap();
+        let _ = wire::read_message(&mut socket).unwrap().unwrap();
+        let payload = bencode::encode_to_vec(&Value::dict([
+            ("m", Value::dict([("ut_metadata", Value::int(2))])),
+            ("metadata_size", Value::int(server_info.len() as i64)),
+        ]));
+        wire::write_message(&mut socket, &wire::Message::Extended { id: 0, payload }).unwrap();
+
+        // Reject the piece once, then serve it when it is re-requested: the
+        // exchange must recover instead of dropping the peer.
+        let reject = wire::Message::Extended {
+            id: 1,
+            payload: bencode::encode_to_vec(&Value::dict([
+                ("msg_type", Value::int(2)),
+                ("piece", Value::int(0)),
+            ])),
+        };
+        let mut rejected = false;
+        loop {
+            let message = wire::read_message(&mut socket).unwrap().unwrap();
+            let wire::Message::Extended { id: 2, payload } = message else {
+                panic!("expected ut_metadata request, got {message:?}");
+            };
+            let extension::MetadataMessage::Request { piece } =
+                extension::decode_metadata_message(&payload).unwrap()
+            else {
+                panic!("expected metadata request");
+            };
+            if piece == 0 && !rejected {
+                rejected = true;
+                wire::write_message(&mut socket, &reject).unwrap();
+                continue;
+            }
+            wire::write_message(&mut socket, &data_message(&server_info, 1, piece)).unwrap();
+            break;
+        }
+    });
+
+    let mut stream =
+        crate::peer::connect(address, &info_hash, &[b'A'; 20], Duration::from_secs(5)).unwrap();
+    let fetched = fetch(&mut stream, &info_hash).unwrap();
+    assert_eq!(fetched, info);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_peer_that_always_rejects_fails_the_exchange() {
+    let info = bencode::encode_to_vec(&Value::dict([
+        ("name", Value::text("deny.bin")),
+        ("piece length", Value::int(16384)),
+        ("pieces", Value::bytes(vec![0x17; 20])),
+        ("length", Value::int(40_000)),
+    ]));
+    let info_hash = sha1::sha1(&info);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let mut socket = accept_plaintext(&listener);
+        let _ = handshake::read(&mut socket, &info_hash).unwrap();
+        handshake::write(&mut socket, &info_hash, &[b'F'; 20], true, false).unwrap();
+        let _ = wire::read_message(&mut socket).unwrap().unwrap();
+        let payload = bencode::encode_to_vec(&Value::dict([
+            ("m", Value::dict([("ut_metadata", Value::int(2))])),
+            ("metadata_size", Value::int(info.len() as i64)),
+        ]));
+        wire::write_message(&mut socket, &wire::Message::Extended { id: 0, payload }).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        // Refuse every request: after the retry cap the client must give up
+        // on this peer rather than loop forever.
+        let reject = wire::Message::Extended {
+            id: 1,
+            payload: bencode::encode_to_vec(&Value::dict([
+                ("msg_type", Value::int(2)),
+                ("piece", Value::int(0)),
+            ])),
+        };
+        for _ in 0..4 {
+            if wire::read_message(&mut socket).is_err() {
+                break;
+            }
+            let _ = wire::write_message(&mut socket, &reject);
+        }
+    });
+
+    let mut stream =
+        crate::peer::connect(address, &info_hash, &[b'A'; 20], Duration::from_secs(5)).unwrap();
+    assert!(matches!(
+        fetch(&mut stream, &info_hash),
+        Err(MetadataError::Rejected(0))
+    ));
+    server.join().unwrap();
+}
