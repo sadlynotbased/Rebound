@@ -204,36 +204,34 @@ pub(super) fn lookup_token_holders(
     }
 
     let mut queried: HashSet<SocketAddr> = HashSet::new();
-    let mut pending: HashMap<u32, SocketAddr> = HashMap::new();
-    for _ in 0..MAX_ROUNDS {
-        let candidates = lookup_candidates(&session, &bootstrap, &queried, target);
-        if candidates.is_empty() {
-            break;
-        }
-        for address in candidates {
-            queried.insert(address);
-            let transaction = session.next_transaction();
-            let id = session.id_for(address).to_vec();
-            let Some(socket) = session.socket_for(address) else {
-                continue;
-            };
-            send_topic_query(
-                socket,
-                address,
-                transaction,
-                "get",
-                vec![
-                    ("id", Value::bytes(id)),
-                    ("target", Value::bytes(target.to_vec())),
-                ],
-                topic,
-            )?;
-            pending.insert(transaction, address);
-        }
-        drain(&mut session, &mut pending, config.timeout)?;
+    let mut outstanding = Outstanding::default();
+    let max_queries = MAX_ROUNDS * LOOKUP_CONCURRENCY;
+    let deadline = Instant::now() + config.timeout * MAX_ROUNDS as u32;
+    while Instant::now() < deadline {
         if session.tokens.len() >= K {
             break;
         }
+        outstanding.expire(config.timeout);
+        while outstanding.len() < LOOKUP_CONCURRENCY && queried.len() < max_queries {
+            let candidates = lookup_candidates(&session, &bootstrap, &queried, target);
+            if candidates.is_empty() {
+                break;
+            }
+            for address in candidates {
+                if outstanding.len() >= LOOKUP_CONCURRENCY || queried.len() >= max_queries {
+                    break;
+                }
+                queried.insert(address);
+                if let Some(transaction) = fire_get(&mut session, address, target, None, topic)? {
+                    outstanding.insert(transaction, address);
+                }
+            }
+        }
+        if outstanding.is_empty() {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        session.receive(&mut outstanding.pending, remaining.min(config.timeout))?;
     }
 
     let mut holders: Vec<SocketAddr> = session.tokens.keys().copied().collect();
