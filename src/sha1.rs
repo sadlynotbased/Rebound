@@ -92,34 +92,40 @@ impl Sha1 {
             self.buffered += take;
             data = &data[take..];
             if self.buffered == 64 {
-                let block = self.buffer;
-                self.compress(&block);
+                Self::compress(&mut self.state, &self.buffer);
                 self.buffered = 0;
             }
         }
 
-        while data.len() >= 64 {
-            let mut block = [0u8; 64];
-            block.copy_from_slice(&data[..64]);
-            self.compress(&block);
-            data = &data[64..];
+        // Whole blocks are compressed straight from the input slice with no
+        // intermediate copy; only the tail is buffered.
+        let (blocks, remainder) = data.as_chunks::<64>();
+        for block in blocks {
+            Self::compress(&mut self.state, block);
         }
-
-        if !data.is_empty() {
-            self.buffer[..data.len()].copy_from_slice(data);
-            self.buffered = data.len();
+        if !remainder.is_empty() {
+            self.buffer[..remainder.len()].copy_from_slice(remainder);
+            self.buffered = remainder.len();
         }
     }
 
     /// Finish the hash and return the 20-byte digest.
     pub fn finalize(mut self) -> [u8; 20] {
         let bit_length = self.length.wrapping_mul(8);
-        self.update(&[0x80]);
-        while self.buffered != 56 {
-            self.update(&[0]);
+
+        // Pad directly in the buffer: 0x80, zeros up to byte 56, then the
+        // 64-bit big-endian bit length. If fewer than nine bytes remain the
+        // padding spans two blocks.
+        self.buffer[self.buffered] = 0x80;
+        self.buffered += 1;
+        if self.buffered > 56 {
+            self.buffer[self.buffered..].fill(0);
+            Self::compress(&mut self.state, &self.buffer);
+            self.buffered = 0;
         }
-        self.update(&bit_length.to_be_bytes());
-        debug_assert_eq!(self.buffered, 0);
+        self.buffer[self.buffered..56].fill(0);
+        self.buffer[56..].copy_from_slice(&bit_length.to_be_bytes());
+        Self::compress(&mut self.state, &self.buffer);
 
         let mut out = [0u8; 20];
         for (index, word) in self.state.iter().enumerate() {
@@ -128,8 +134,18 @@ impl Sha1 {
         out
     }
 
-    fn compress(&mut self, block: &[u8; 64]) {
-        let mut words = [0u32; 80];
+    /// Compress one 64-byte block into `state`.
+    ///
+    /// The final round's schedule write (round 79) is dead but keeps the
+    /// round macro uniform.
+    #[allow(unused_assignments)]
+    fn compress(state: &mut [u32; 5], block: &[u8]) {
+        debug_assert_eq!(block.len(), 64);
+
+        // Rolling 16-word message schedule: slot `t & 0x0f` holds the word
+        // for round `t - 16` until round `t` overwrites it with the expanded
+        // word.
+        let mut words = [0u32; 16];
         for index in 0..16 {
             words[index] = u32::from_be_bytes([
                 block[index * 4],
@@ -138,38 +154,104 @@ impl Sha1 {
                 block[index * 4 + 3],
             ]);
         }
-        for index in 16..80 {
-            words[index] =
-                (words[index - 3] ^ words[index - 8] ^ words[index - 14] ^ words[index - 16])
-                    .rotate_left(1);
-        }
 
-        let [mut a, mut b, mut c, mut d, mut e] = self.state;
-        for (index, word) in words.iter().enumerate() {
-            let (function, constant) = match index {
-                0..=19 => ((b & c) | ((!b) & d), 0x5a82_7999),
-                20..=39 => (b ^ c ^ d, 0x6ed9_eba1),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdc),
-                _ => (b ^ c ^ d, 0xca62_c1d6),
-            };
-            let temp = a
-                .rotate_left(5)
-                .wrapping_add(function)
-                .wrapping_add(e)
-                .wrapping_add(constant)
-                .wrapping_add(*word);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = temp;
-        }
+        let [mut a, mut b, mut c, mut d, mut e] = *state;
 
-        self.state[0] = self.state[0].wrapping_add(a);
-        self.state[1] = self.state[1].wrapping_add(b);
-        self.state[2] = self.state[2].wrapping_add(c);
-        self.state[3] = self.state[3].wrapping_add(d);
-        self.state[4] = self.state[4].wrapping_add(e);
+        // Rounds 0..15 consume the message words directly.
+        sha1_message_round!(a, b, c, d, e, words, 0, (b & c) | ((!b) & d), K0);
+        sha1_message_round!(a, b, c, d, e, words, 1, (b & c) | ((!b) & d), K0);
+        sha1_message_round!(a, b, c, d, e, words, 2, (b & c) | ((!b) & d), K0);
+        sha1_message_round!(a, b, c, d, e, words, 3, (b & c) | ((!b) & d), K0);
+        sha1_message_round!(a, b, c, d, e, words, 4, (b & c) | ((!b) & d), K0);
+        sha1_message_round!(a, b, c, d, e, words, 5, (b & c) | ((!b) & d), K0);
+        sha1_message_round!(a, b, c, d, e, words, 6, (b & c) | ((!b) & d), K0);
+        sha1_message_round!(a, b, c, d, e, words, 7, (b & c) | ((!b) & d), K0);
+        sha1_message_round!(a, b, c, d, e, words, 8, (b & c) | ((!b) & d), K0);
+        sha1_message_round!(a, b, c, d, e, words, 9, (b & c) | ((!b) & d), K0);
+        sha1_message_round!(a, b, c, d, e, words, 10, (b & c) | ((!b) & d), K0);
+        sha1_message_round!(a, b, c, d, e, words, 11, (b & c) | ((!b) & d), K0);
+        sha1_message_round!(a, b, c, d, e, words, 12, (b & c) | ((!b) & d), K0);
+        sha1_message_round!(a, b, c, d, e, words, 13, (b & c) | ((!b) & d), K0);
+        sha1_message_round!(a, b, c, d, e, words, 14, (b & c) | ((!b) & d), K0);
+        sha1_message_round!(a, b, c, d, e, words, 15, (b & c) | ((!b) & d), K0);
+
+        // Rounds 16..19 still use the Ch function and the first constant.
+        sha1_round!(a, b, c, d, e, words, 16, (b & c) | ((!b) & d), K0);
+        sha1_round!(a, b, c, d, e, words, 17, (b & c) | ((!b) & d), K0);
+        sha1_round!(a, b, c, d, e, words, 18, (b & c) | ((!b) & d), K0);
+        sha1_round!(a, b, c, d, e, words, 19, (b & c) | ((!b) & d), K0);
+
+        // Rounds 20..39 use Parity and the second constant.
+        sha1_round!(a, b, c, d, e, words, 20, b ^ c ^ d, K1);
+        sha1_round!(a, b, c, d, e, words, 21, b ^ c ^ d, K1);
+        sha1_round!(a, b, c, d, e, words, 22, b ^ c ^ d, K1);
+        sha1_round!(a, b, c, d, e, words, 23, b ^ c ^ d, K1);
+        sha1_round!(a, b, c, d, e, words, 24, b ^ c ^ d, K1);
+        sha1_round!(a, b, c, d, e, words, 25, b ^ c ^ d, K1);
+        sha1_round!(a, b, c, d, e, words, 26, b ^ c ^ d, K1);
+        sha1_round!(a, b, c, d, e, words, 27, b ^ c ^ d, K1);
+        sha1_round!(a, b, c, d, e, words, 28, b ^ c ^ d, K1);
+        sha1_round!(a, b, c, d, e, words, 29, b ^ c ^ d, K1);
+        sha1_round!(a, b, c, d, e, words, 30, b ^ c ^ d, K1);
+        sha1_round!(a, b, c, d, e, words, 31, b ^ c ^ d, K1);
+        sha1_round!(a, b, c, d, e, words, 32, b ^ c ^ d, K1);
+        sha1_round!(a, b, c, d, e, words, 33, b ^ c ^ d, K1);
+        sha1_round!(a, b, c, d, e, words, 34, b ^ c ^ d, K1);
+        sha1_round!(a, b, c, d, e, words, 35, b ^ c ^ d, K1);
+        sha1_round!(a, b, c, d, e, words, 36, b ^ c ^ d, K1);
+        sha1_round!(a, b, c, d, e, words, 37, b ^ c ^ d, K1);
+        sha1_round!(a, b, c, d, e, words, 38, b ^ c ^ d, K1);
+        sha1_round!(a, b, c, d, e, words, 39, b ^ c ^ d, K1);
+
+        // Rounds 40..59 use Maj and the third constant.
+        sha1_round!(a, b, c, d, e, words, 40, (b & c) | (b & d) | (c & d), K2);
+        sha1_round!(a, b, c, d, e, words, 41, (b & c) | (b & d) | (c & d), K2);
+        sha1_round!(a, b, c, d, e, words, 42, (b & c) | (b & d) | (c & d), K2);
+        sha1_round!(a, b, c, d, e, words, 43, (b & c) | (b & d) | (c & d), K2);
+        sha1_round!(a, b, c, d, e, words, 44, (b & c) | (b & d) | (c & d), K2);
+        sha1_round!(a, b, c, d, e, words, 45, (b & c) | (b & d) | (c & d), K2);
+        sha1_round!(a, b, c, d, e, words, 46, (b & c) | (b & d) | (c & d), K2);
+        sha1_round!(a, b, c, d, e, words, 47, (b & c) | (b & d) | (c & d), K2);
+        sha1_round!(a, b, c, d, e, words, 48, (b & c) | (b & d) | (c & d), K2);
+        sha1_round!(a, b, c, d, e, words, 49, (b & c) | (b & d) | (c & d), K2);
+        sha1_round!(a, b, c, d, e, words, 50, (b & c) | (b & d) | (c & d), K2);
+        sha1_round!(a, b, c, d, e, words, 51, (b & c) | (b & d) | (c & d), K2);
+        sha1_round!(a, b, c, d, e, words, 52, (b & c) | (b & d) | (c & d), K2);
+        sha1_round!(a, b, c, d, e, words, 53, (b & c) | (b & d) | (c & d), K2);
+        sha1_round!(a, b, c, d, e, words, 54, (b & c) | (b & d) | (c & d), K2);
+        sha1_round!(a, b, c, d, e, words, 55, (b & c) | (b & d) | (c & d), K2);
+        sha1_round!(a, b, c, d, e, words, 56, (b & c) | (b & d) | (c & d), K2);
+        sha1_round!(a, b, c, d, e, words, 57, (b & c) | (b & d) | (c & d), K2);
+        sha1_round!(a, b, c, d, e, words, 58, (b & c) | (b & d) | (c & d), K2);
+        sha1_round!(a, b, c, d, e, words, 59, (b & c) | (b & d) | (c & d), K2);
+
+        // Rounds 60..79 use Parity and the fourth constant.
+        sha1_round!(a, b, c, d, e, words, 60, b ^ c ^ d, K3);
+        sha1_round!(a, b, c, d, e, words, 61, b ^ c ^ d, K3);
+        sha1_round!(a, b, c, d, e, words, 62, b ^ c ^ d, K3);
+        sha1_round!(a, b, c, d, e, words, 63, b ^ c ^ d, K3);
+        sha1_round!(a, b, c, d, e, words, 64, b ^ c ^ d, K3);
+        sha1_round!(a, b, c, d, e, words, 65, b ^ c ^ d, K3);
+        sha1_round!(a, b, c, d, e, words, 66, b ^ c ^ d, K3);
+        sha1_round!(a, b, c, d, e, words, 67, b ^ c ^ d, K3);
+        sha1_round!(a, b, c, d, e, words, 68, b ^ c ^ d, K3);
+        sha1_round!(a, b, c, d, e, words, 69, b ^ c ^ d, K3);
+        sha1_round!(a, b, c, d, e, words, 70, b ^ c ^ d, K3);
+        sha1_round!(a, b, c, d, e, words, 71, b ^ c ^ d, K3);
+        sha1_round!(a, b, c, d, e, words, 72, b ^ c ^ d, K3);
+        sha1_round!(a, b, c, d, e, words, 73, b ^ c ^ d, K3);
+        sha1_round!(a, b, c, d, e, words, 74, b ^ c ^ d, K3);
+        sha1_round!(a, b, c, d, e, words, 75, b ^ c ^ d, K3);
+        sha1_round!(a, b, c, d, e, words, 76, b ^ c ^ d, K3);
+        sha1_round!(a, b, c, d, e, words, 77, b ^ c ^ d, K3);
+        sha1_round!(a, b, c, d, e, words, 78, b ^ c ^ d, K3);
+        sha1_round!(a, b, c, d, e, words, 79, b ^ c ^ d, K3);
+
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
     }
 }
 
