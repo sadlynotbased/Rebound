@@ -7,8 +7,85 @@
 
 use crate::metadata::{FileSelection, TorrentInfo};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Write};
+#[cfg(not(any(unix, windows)))]
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+
+/// Write `data` to `file` starting at `offset`, without moving the file's
+/// shared cursor.
+///
+/// Positioned writes (`pwrite` on Unix) skip the `lseek` every write
+/// previously paid and leave the cursor wherever it was, so an interleaved
+/// read (a peer being served while a piece completes) can never disturb a
+/// write, or the other way around.
+#[cfg(unix)]
+fn positioned_write(file: &File, offset: u64, data: &[u8]) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.write_all_at(data, offset)
+}
+
+/// Read from `file` starting at `offset` into `buffer`, without moving the
+/// file's shared cursor.
+#[cfg(unix)]
+fn positioned_read(file: &File, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buffer, offset)
+}
+
+/// [`positioned_write`] for Windows: `seek_write` may write fewer bytes than
+/// asked, so the remaining span is retried at the advanced offset.
+#[cfg(windows)]
+fn positioned_write(file: &File, mut offset: u64, mut data: &[u8]) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !data.is_empty() {
+        let written = file.seek_write(data, offset)?;
+        if written == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "could not write to the torrent file",
+            ));
+        }
+        data = &data[written..];
+        offset += written as u64;
+    }
+    Ok(())
+}
+
+/// [`positioned_read`] for Windows: `seek_read` may read fewer bytes than
+/// asked, so the remaining span is retried until the buffer is full.
+#[cfg(windows)]
+fn positioned_read(file: &File, mut offset: u64, mut buffer: &mut [u8]) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buffer.is_empty() {
+        let read = file.seek_read(buffer, offset)?;
+        if read == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "could not read the torrent file",
+            ));
+        }
+        buffer = &mut buffer[read..];
+        offset += read as u64;
+    }
+    Ok(())
+}
+
+/// Fall back to explicit seeks on platforms without positioned I/O in the
+/// standard library. Storage is used behind a mutex, so the shared cursor
+/// stays consistent.
+#[cfg(not(any(unix, windows)))]
+fn positioned_write(file: &mut File, offset: u64, data: &[u8]) -> io::Result<()> {
+    file.seek(SeekFrom::Start(offset))?;
+    file.write_all(data)
+}
+
+/// See [`positioned_write`]: the same seek-based fallback for reads.
+#[cfg(not(any(unix, windows)))]
+fn positioned_read(file: &mut File, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
+    file.seek(SeekFrom::Start(offset))?;
+    file.read_exact(buffer)
+}
 
 struct Slot {
     /// `None` for padding regions, which are skipped.
@@ -96,6 +173,12 @@ impl Storage {
     }
 
     /// Write bytes at an absolute offset in the torrent's byte stream.
+    ///
+    /// Each file span is one positioned write, so a piece that fits in one
+    /// file costs a single `pwrite` (previously `lseek` + `write`); the
+    /// kernel's page cache buffers it, matching the pre-sized sparse files
+    /// this module creates. No userspace buffering is used, so bytes are
+    /// readable the moment the write returns (upload serving, resume scans).
     pub fn write_at(&mut self, mut offset: u64, mut data: &[u8]) -> io::Result<()> {
         let mut index = self
             .slots
@@ -121,8 +204,7 @@ impl Storage {
                 continue;
             }
             if let Some(file) = &mut slot.file {
-                file.seek(SeekFrom::Start(within))?;
-                file.write_all(&data[..take])?;
+                positioned_write(file, within, &data[..take])?;
             }
             offset += take as u64;
             data = &data[take..];
@@ -132,6 +214,9 @@ impl Storage {
     }
 
     /// Read bytes at an absolute offset, filling padding regions with zeros.
+    ///
+    /// Each file span is one positioned read (`pread`), so a block served to
+    /// a peer or a piece checked at resume costs one syscall per span.
     pub fn read_at(&mut self, mut offset: u64, mut buffer: &mut [u8]) -> io::Result<()> {
         let mut index = self
             .slots
@@ -157,10 +242,7 @@ impl Storage {
                 continue;
             }
             match &mut slot.file {
-                Some(file) => {
-                    file.seek(SeekFrom::Start(within))?;
-                    file.read_exact(&mut buffer[..take])?;
-                }
+                Some(file) => positioned_read(file, within, &mut buffer[..take])?,
                 None => buffer[..take].fill(0),
             }
             offset += take as u64;
