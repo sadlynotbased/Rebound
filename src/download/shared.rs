@@ -37,6 +37,61 @@ impl ClaimTrack {
         }
     }
 }
+
+/// Duplicate-admission state of one claimed piece.
+///
+/// Endgame recovery duplicates the pieces of slow or silent holders, but
+/// without a bound every idle connection can pile onto the same piece and
+/// spend download slots (and the holders' upload) on copies that will never
+/// be kept. `downloaders` counts the claims admitted for the piece and
+/// [`claim::MAX_PIECE_DOWNLOADERS`] caps it: the claim paths pass over a
+/// piece at the cap while any other piece is claimable, and the count
+/// opens again when a downloader gives the piece up
+/// ([`Shared::requeue`]) or the piece completes.
+#[derive(Clone, Copy)]
+pub(super) struct DupTrack {
+    /// Downloaders admitted for the piece so far (see
+    /// [`claim::DUP_LIFETIME`] for how stale entries are re-based).
+    pub(super) downloaders: u32,
+    /// When the last duplicate admission happened; also the reference point
+    /// for expiring the count.
+    pub(super) dup_at: Instant,
+}
+
+/// The download identity used by the process-wide maps ([`completion_slots`],
+/// the verify-failure counter): the `Shared` address. Every `Arc` clone of
+/// one download shares it, and distinct downloads never share an address
+/// while both are alive.
+pub(super) fn shared_key(shared: &Shared) -> usize {
+    shared as *const Shared as usize
+}
+
+/// The duplicate-admission map key for one claimed piece of one download.
+///
+/// Besides the [`shared_key`], the key carries the download's `started`
+/// time: addresses are recycled across downloads, and a leftover entry of a
+/// finished download at the same address must never gate a new download's
+/// pieces. `started` distinguishes the incarnations, so admission state is
+/// exact without any cleanup pass.
+pub(super) fn claim_key(shared: &Shared, piece: u32) -> (usize, Instant, u32) {
+    (shared_key(shared), shared.started, piece)
+}
+
+/// The duplicate-admission map, keyed by [`claim_key`].
+type DupClaims = BTreeMap<(usize, Instant, u32), DupTrack>;
+
+/// Duplicate-admission state of the pieces each download has claimed, keyed
+/// by [`claim_key`].
+///
+/// Keyed per download like [`completion_slots`], so `Shared` keeps its
+/// layout for its other users (tests construct it literally). Touched once
+/// per claim, per requeue and per completion — nothing next to the
+/// per-block path.
+pub(super) fn dup_claims() -> &'static Mutex<DupClaims> {
+    static CLAIMS: OnceLock<Mutex<DupClaims>> = OnceLock::new();
+    CLAIMS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
 pub(super) struct Shared {
     pub(super) info_hash: [u8; 20],
     /// BEP 27: only tracker-provided peers are allowed, so PEX and DHT are off.
@@ -435,9 +490,69 @@ impl Shared {
         }
     }
 
-    /// Refresh a piece's claim time, called when the piece is claimed.
+    /// Refresh a piece's claim, called when the piece is claimed.
+    ///
+    /// A first claim (no entry yet) starts a fresh progress tracker and a
+    /// fresh duplicate-admission count. A duplicate claim — the stale-claim
+    /// path or an endgame duplicate — keeps the piece's existing tracker:
+    /// the piece's staleness must reflect the evidence of every downloader,
+    /// so a duplicate that has not heard anything cannot make a trickling
+    /// holder look freshly claimed, and the window the duplicate inherits
+    /// is the one the piece is actually being judged on. Spreading idle
+    /// peers across stale pieces is done by the downloader cap
+    /// ([`claim::MAX_PIECE_DOWNLOADERS`], enforced in `claim.rs`) instead
+    /// of a timestamp reset.
+    ///
+    /// Each duplicate claim is one admitted downloader: the count grows by
+    /// one (re-based to one when the previous admission history has
+    /// expired, see [`claim::DUP_LIFETIME`]) and saturates at the cap so
+    /// concurrent admissions cannot push the count past it. The cap is a
+    /// bound on wasted duplicate work, not an exact roster of connections.
     pub(super) fn note_claim(&self, index: u32) {
-        self.claimed
+        let fresh = {
+            let mut claimed = self.claimed.lock().unwrap();
+            // Merge (keep the tracker) when the piece is already claimed —
+            // a duplicate must not make a stalled holder look fresh — and
+            // only a genuinely new claim starts fresh evidence.
+            let fresh = !claimed.contains_key(&index);
+            if fresh {
+                claimed.insert(index, ClaimTrack::fresh());
+            }
+            fresh
+        };
+        let now = Instant::now();
+        let mut claims = dup_claims().lock().unwrap();
+        match claims.get_mut(&(shared_key(self), self.started, index)) {
+            Some(track) if fresh => {
+                // A fresh claim is the piece's first live downloader: any
+                // admission history the entry carries belongs to a download
+                // that is gone (the key is an address, and addresses are
+                // recycled), so it is replaced wholesale.
+                *track = DupTrack {
+                    downloaders: 1,
+                    dup_at: now,
+                };
+            }
+            Some(track) => {
+                track.downloaders = if now.duration_since(track.dup_at) >= claim::DUP_LIFETIME {
+                    1
+                } else {
+                    (track.downloaders + 1).min(claim::MAX_PIECE_DOWNLOADERS)
+                };
+                track.dup_at = now;
+            }
+            None => {
+                claims.insert(
+                    (shared_key(self), self.started, index),
+                    DupTrack {
+                        downloaders: 1,
+                        dup_at: now,
+                    },
+                );
+            }
+        }
+    }
+
             .lock()
             .unwrap()
             .insert(index, ClaimTrack::fresh());
@@ -454,15 +569,46 @@ impl Shared {
         entries
     }
 
+    /// Put a piece back into the download queue.
+    ///
+    /// Besides queueing, this frees one duplicate-admission slot: a requeue
+    /// is always a downloader giving the piece up (its job stalled, was
+    /// cancelled, rejected or the connection died), so the piece's
+    /// downloader count must drop by one. When the last downloader leaves,
+    /// the entry goes entirely and the next claim starts fresh.
     pub(super) fn requeue(&self, piece: u32) {
-        if !self.have.lock().unwrap().get(piece as usize) {
-            self.queue.lock().unwrap().push_back(piece);
+        if self.have.lock().unwrap().get(piece as usize) {
+            return;
+        }
+        self.queue.lock().unwrap().push_back(piece);
+        let mut claims = dup_claims().lock().unwrap();
+        let key = (shared_key(self), self.started, piece);
+        if let Some(track) = claims.get_mut(&key) {
+            track.downloaders = track.downloaders.saturating_sub(1);
+            if track.downloaders == 0 {
+                claims.remove(&key);
+            }
         }
     }
 
     pub(super) fn endgame(&self) -> bool {
         let remaining = self.remaining.load(Ordering::Relaxed);
         remaining <= 4 || remaining * 100 <= self.num_pieces
+    }
+
+    /// Forget a piece's claim: the piece completed (or a duplicate of it
+    /// did), so no downloader is working on it any more. Drops both the
+    /// progress tracker and the duplicate-admission entry.
+    ///
+    /// Lock order with [`Shared::complete_piece`]: `have` (when held) →
+    /// `claimed` → the duplicate map. Nothing takes `have` while holding
+    /// either of the other two, so the order cannot cycle.
+    fn drop_claim(&self, piece: u32) {
+        self.claimed.lock().unwrap().remove(&piece);
+        dup_claims()
+            .lock()
+            .unwrap()
+            .remove(&(shared_key(self), self.started, piece));
     }
 
     /// Store a verified piece and mark it have.
@@ -491,7 +637,7 @@ impl Shared {
         // claim either way so no stale entry lingers. This needs no write
         // slot, so it stays the cheap path for endgame duplicates.
         if self.have.lock().unwrap().get(piece as usize) {
-            self.claimed.lock().unwrap().remove(&piece);
+            self.drop_claim(piece);
             return Ok(());
         }
         // Own this piece's write slot for the whole completion; the guard
@@ -500,7 +646,7 @@ impl Shared {
         // Re-check now that the slot is ours: a duplicate may have completed
         // the piece while we waited for the previous writer.
         if self.have.lock().unwrap().get(piece as usize) {
-            self.claimed.lock().unwrap().remove(&piece);
+            self.drop_claim(piece);
             return Ok(());
         }
         self.storage
@@ -544,8 +690,9 @@ impl Shared {
                             remaining.checked_sub(1)
                         });
             }
-            // The piece is ours: its claim entry must not look stale.
-            self.claimed.lock().unwrap().remove(&piece);
+            // The piece is ours: its claim entry must not look stale, and
+            // its downloader cap is done counting.
+            self.drop_claim(piece);
         }
         self.downloaded
             .fetch_add(data.len() as u64, Ordering::Relaxed);

@@ -36,6 +36,35 @@ pub(super) const CLAIM_RATE_MIN_BLOCKS: u32 = 8;
 /// out, so a steadily delivering holder never accumulates a false positive.
 pub(super) const CLAIM_RATE_WINDOW_BLOCKS: u32 = 32;
 
+/// Downloaders a claimed piece admits at once.
+///
+/// Endgame duplication exists to finish the tail faster, but without a
+/// bound every idle connection can pile onto the same piece, spending
+/// download slots and the holders' upload on copies that will never be
+/// kept. The claim paths pass over a piece at this many downloaders while
+/// any other piece is claimable; the count is one of live downloaders, so
+/// it opens again when one requeues its piece ([`Shared::requeue`]) or the
+/// piece completes. An idle peer that waits out the cap costs nothing: it
+/// re-evaluates on its next poll.
+pub(super) const MAX_PIECE_DOWNLOADERS: u32 = 3;
+
+/// Duplicate admissions older than this no longer count against
+/// [`MAX_PIECE_DOWNLOADERS`].
+///
+/// The downloader count grows on [`Shared::note_claim`] and shrinks when a
+/// downloader requeues its piece, but two paths escape that accounting: a
+/// hash-proof requeue (v2 torrents) never goes through
+/// [`Shared::requeue`], and a connection that re-claims a piece it already
+/// holds counts an admission without producing a job. Both heal here —
+/// within this window every stalled downloader is reclaimed
+/// ([`STALE_JOB`](session::STALE_JOB)), so an entry quiet that long counts
+/// as one unknown downloader instead of an exact history. The cost is at
+/// most one extra concurrent duplicate after a quiet [`DUP_LIFETIME`],
+/// which the cap tolerates; the alternative, an entry stuck at the cap
+/// with no live downloader, would hold the piece hostage until the idle
+/// timeout.
+pub(super) const DUP_LIFETIME: Duration = session::STALE_JOB;
+
 /// How many missing pieces still count as endgame for queueing, widening
 /// [`Shared::endgame`]'s absolute floor of 4.
 ///
