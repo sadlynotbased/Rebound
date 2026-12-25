@@ -222,6 +222,8 @@ enum StepState {
     Running,
     Done(String),
     Failed(String),
+    /// The run ended before the step did: quietly dropped, not failed.
+    Abandoned,
 }
 
 /// One spinner line of the live block.
@@ -334,6 +336,10 @@ fn visible_width(text: &str) -> usize {
 }
 
 /// Stop the live block: settle it into the scrollback and leave.
+///
+/// Steps that were still spinning when the run ended (a DHT lookup
+/// outliving an already-complete download, say) are marked abandoned, so
+/// the transcript never shows a frozen spinner.
 pub fn finish() {
     STOP.store(true, Ordering::Relaxed);
     let handle = state().lock().unwrap().renderer.take();
@@ -345,6 +351,22 @@ pub fn finish() {
         return;
     }
     state.begun = false;
+    let mut abandoned: Vec<String> = Vec::new();
+    for line in &mut state.lines {
+        if let Line::Step(step) = line {
+            if matches!(step.state, StepState::Running) {
+                step.state = StepState::Abandoned;
+                abandoned.push(step.label.clone());
+            }
+        }
+    }
+    if !state.interactive {
+        drop(state);
+        for label in &abandoned {
+            let _ = writeln!(io::stderr(), "  · {label}");
+        }
+        return;
+    }
     settle(&mut state);
 }
 
@@ -586,6 +608,10 @@ fn step_line(step: &Step, frame: usize, color: &ColorMode) -> String {
             detail,
             color,
         ),
+        StepState::Abandoned => {
+            // A quiet dot: the run ended before this step did.
+            dim(color, &format!("· {}", step.label))
+        }
     }
 }
 
@@ -862,6 +888,36 @@ mod tests {
         assert_eq!(speed_text(3_000_000_000_000.0), "3.0 TB/s");
         // Past the last unit the number just grows.
         assert_eq!(speed_text(4_000_000_000_000_000.0), "4000.0 TB/s");
+    }
+
+    #[test]
+    fn steps_still_running_when_the_run_ends_are_abandoned() {
+        // An already-complete download can finish before the DHT lookup
+        // does; the spinner must not freeze forever.
+        let color = ColorMode {
+            enabled: true,
+            truecolor: false,
+        };
+        let step = |state| {
+            Line::Step(Step {
+                label: "DHT lookup".to_string(),
+                state,
+            })
+        };
+        let lines = vec![
+            step(StepState::Abandoned),
+            step(StepState::Done("101 peers".to_string())),
+        ];
+        let lines = block_lines(&state(lines, None, color), 80);
+        assert_eq!(strip(&lines[0]), "· DHT lookup");
+        assert!(lines[0].starts_with("\x1b[38;5;241m· DHT lookup\x1b[0m"));
+        assert_eq!(strip(&lines[1]), "✔ DHT lookup (101 peers)");
+        // Plain mode: the same line, unpainted.
+        let plain = block_lines(
+            &state(vec![step(StepState::Abandoned)], None, ColorMode::off()),
+            80,
+        );
+        assert_eq!(plain[0], "· DHT lookup");
     }
 
     #[test]
