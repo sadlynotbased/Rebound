@@ -27,21 +27,65 @@ pub(super) const CLAIM_RATE_WINDOW: Duration = Duration::from_secs(2);
 /// Blocks a claimed piece must deliver per [`CLAIM_RATE_WINDOW`] to look
 /// healthy. Eight blocks per two seconds is 64 KB/s: far below what any
 /// unchoked connection on a real link delivers, so only genuinely slow
-/// holders are duplicated.
+/// holders are duplicated. [`claim_is_stale`] scales the count by the
+/// window's full age, so this is a pace, not a one-off count: a holder is
+/// judged on its average rate however long the window has been open.
 pub(super) const CLAIM_RATE_MIN_BLOCKS: u32 = 8;
 
 /// Blocks that slide the rate window forward without waiting for it to age
 /// out, so a steadily delivering holder never accumulates a false positive.
 pub(super) const CLAIM_RATE_WINDOW_BLOCKS: u32 = 32;
 
+/// How many missing pieces still count as endgame for queueing, widening
+/// [`Shared::endgame`]'s absolute floor of 4.
+///
+/// On a 436-piece torrent [`Shared::endgame`] covers only the final 4 pieces
+/// (0.9%), and the claims just before that are exactly where the tail
+/// crawls: every idle connection waits out a stale-claim timeout before it
+/// may help. Claims are kept duplicateable from this many pieces out — or
+/// the shared 1% threshold, whichever is larger, so huge torrents do not
+/// start duplicating earlier than they already do. Whether an individual
+/// claim stays queued is still decided per piece by
+/// [`keep_claim_in_queue`].
+pub(super) const ENDGAME_PIECES: usize = 8;
+
+/// Whether a freshly claimed piece stays in the queue for duplication.
+///
+/// In endgame the claim is pushed back so another peer may request the piece
+/// immediately, instead of every idle connection waiting for the holder's
+/// claim to go stale. [`Shared::endgame`] marks the narrow version of that
+/// window; [`ENDGAME_PIECES`] widens the absolute floor. A piece is only
+/// left queueable when a second connected peer also holds it
+/// (`availability`): a duplicate needs a peer that has the data, and a
+/// single-holder piece would just idle in the queue — only the stale-claim
+/// path could ever pick it up, exactly as outside endgame.
+fn keep_claim_in_queue(shared: &Shared, piece: u32, availability: &[u32]) -> bool {
+    let remaining = shared.remaining.load(Ordering::Relaxed);
+    // `Shared::endgame` stays in the decision so this widening and the
+    // shared threshold cannot drift apart.
+    (shared.endgame() || remaining <= ENDGAME_PIECES.max(shared.num_pieces / 100))
+        && availability
+            .get(piece as usize)
+            .copied()
+            .is_some_and(|holders| holders >= 2)
+}
+
 /// Whether a claimed piece's progress looks too slow to keep exclusive.
 ///
-/// Stale by silence (no block for [`STALE_PIECE`]) or stale by rate (fewer
-/// than [`CLAIM_RATE_MIN_BLOCKS`] blocks within the last
-/// [`CLAIM_RATE_WINDOW`]).
+/// Stale by silence (no block for [`STALE_PIECE`]) or stale by rate: the
+/// window has aged past [`CLAIM_RATE_WINDOW`] and the blocks delivered since
+/// it opened fall short of [`CLAIM_RATE_MIN_BLOCKS`] per window's worth of
+/// elapsed time. Scaling by the window's age judges the holder on its
+/// average pace. A fixed count would let a trickler that piles up the
+/// minimum blocks over minutes — while delivering a fraction of the rate —
+/// pass the check and crawl through the tail unduplicated for the minutes
+/// it takes the count to reach the slide threshold again.
 pub(super) fn claim_is_stale(track: &ClaimTrack) -> bool {
+    let window = track.window.elapsed();
     track.last_block.elapsed() >= STALE_PIECE
-        || (track.window.elapsed() >= CLAIM_RATE_WINDOW && track.blocks < CLAIM_RATE_MIN_BLOCKS)
+        || (window >= CLAIM_RATE_WINDOW
+            && u128::from(track.blocks) * CLAIM_RATE_WINDOW.as_millis()
+                < u128::from(CLAIM_RATE_MIN_BLOCKS) * window.as_millis())
 }
 
 /// Pick the rarest piece the peer can serve.
@@ -164,7 +208,7 @@ pub(super) fn claim_piece(
     match choose_piece(&queue, &have, &availability, peer_has, allowed_fast, skip) {
         Some(position) => {
             let piece = queue.remove(position).unwrap();
-            if shared.endgame() {
+            if keep_claim_in_queue(shared, piece, &availability) {
                 // Endgame: let another peer duplicate the request.
                 queue.push_back(piece);
             }
@@ -384,6 +428,8 @@ mod tests {
         let mut flags = [true; 8];
         flags[7] = false;
         let (shared, directory) = shared_for(&flags, None, vec![7]);
+        // A second connected peer holds the piece, so a duplicate can claim it.
+        shared.availability.lock().unwrap()[7] = 2;
         assert!(shared.endgame());
         assert!(matches!(
             claim_piece(&shared, None, None, None),
@@ -391,6 +437,46 @@ mod tests {
         ));
         // Endgame keeps the piece in the queue so another peer duplicates it.
         assert!(shared.queue.lock().unwrap().contains(&7));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn endgame_queueing_starts_before_the_shared_threshold() {
+        // Five of eight pieces missing: `Shared::endgame` does not apply
+        // yet (5 > 4 and 500 > 8), but the widened floor covers the final
+        // eight pieces, so the crawl-prone claims before the last four are
+        // still duplicateable.
+        let mut flags = [false; 8];
+        flags[0] = true;
+        flags[1] = true;
+        flags[2] = true;
+        let (shared, directory) = shared_for(&flags, None, vec![7]);
+        assert!(!shared.endgame());
+        shared.availability.lock().unwrap()[7] = 2;
+        assert!(matches!(
+            claim_piece(&shared, None, None, None),
+            Claim::Piece(7)
+        ));
+        assert!(shared.queue.lock().unwrap().contains(&7));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_single_holder_piece_leaves_the_queue_outside_the_shared_threshold() {
+        // Same shortage as above, but no second peer holds the piece: a
+        // duplicate is impossible, so the claim leaves the queue and the
+        // stale-claim path recovers it if the holder stalls.
+        let mut flags = [false; 8];
+        flags[0] = true;
+        flags[1] = true;
+        flags[2] = true;
+        let (shared, directory) = shared_for(&flags, None, vec![7]);
+        assert!(!shared.endgame());
+        assert!(matches!(
+            claim_piece(&shared, None, None, None),
+            Claim::Piece(7)
+        ));
+        assert!(!shared.queue.lock().unwrap().contains(&7));
         std::fs::remove_dir_all(directory).unwrap();
     }
 
@@ -460,7 +546,10 @@ mod tests {
             ClaimTrack {
                 last_block: at,
                 window: old_window,
-                blocks: CLAIM_RATE_MIN_BLOCKS,
+                // Sixteen blocks in three seconds is well over the cutoff
+                // pace of CLAIM_RATE_MIN_BLOCKS per CLAIM_RATE_WINDOW, so
+                // the claim stays exclusive however the window ages.
+                blocks: CLAIM_RATE_MIN_BLOCKS * 2,
             },
         );
         assert!(matches!(
@@ -468,6 +557,20 @@ mod tests {
             Claim::Done
         ));
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_slow_trickler_is_duplicated_even_once_its_count_passes_the_minimum() {
+        // The holder sent the minimum block count — but over twenty-four
+        // seconds. A fixed count would clear the piece for the minutes it
+        // takes the window to slide, letting the tail crawl at the
+        // trickler's pace; the age-scaled rate still marks it stale.
+        let track = ClaimTrack {
+            last_block: Instant::now(),
+            window: Instant::now().checked_sub(Duration::from_secs(24)).unwrap(),
+            blocks: CLAIM_RATE_MIN_BLOCKS,
+        };
+        assert!(claim_is_stale(&track));
     }
 
     #[test]
