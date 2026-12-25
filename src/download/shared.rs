@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::OnceLock;
 
 /// A bitfield with every piece set, for torrents that store all their files.
 pub(super) fn all_pieces(len: usize) -> Bitfield {
@@ -97,6 +98,56 @@ pub(super) struct Shared {
     pub(super) last_progress: Mutex<Instant>,
     /// BEP 16 superseeding state, present only while seeding in that mode.
     pub(super) super_seed: Option<Mutex<SuperSeed>>,
+}
+
+/// Slots of the pieces that currently have a disk write in progress, keyed
+/// by `(download, piece)`.
+///
+/// Keyed by the download's `Shared` address, so concurrent downloads of
+/// different torrents never interact. This lives outside `Shared` so the
+/// struct's layout stays untouched for its other users; it is touched once
+/// per completed piece, which is nothing next to the write it serialises.
+fn completion_slots() -> &'static Mutex<BTreeSet<(usize, u32)>> {
+    static SLOTS: OnceLock<Mutex<BTreeSet<(usize, u32)>>> = OnceLock::new();
+    SLOTS.get_or_init(|| Mutex::new(BTreeSet::new()))
+}
+
+/// Signalled whenever a write slot is released.
+fn completion_signal() -> &'static Condvar {
+    static SIGNAL: OnceLock<Condvar> = OnceLock::new();
+    SIGNAL.get_or_init(Condvar::new)
+}
+
+/// Reserve the write slot for `piece`, waiting while an earlier writer of
+/// the same piece is still going.
+fn reserve_write_slot(shared: &Shared, piece: u32) -> WriteSlot {
+    // The download identity is the `Shared` address; every Arc clone of one
+    // download shares it, and distinct downloads never share an address
+    // while both are alive.
+    let key = (shared as *const Shared as usize, piece);
+    let mut slots = completion_slots().lock().unwrap();
+    while !slots.insert(key) {
+        slots = completion_signal().wait(slots).unwrap();
+    }
+    WriteSlot { key }
+}
+
+/// RAII guard for a reserved write slot.
+///
+/// The slot is released when the completion ends — success, storage error or
+/// panic — so a slot can never be left behind to deadlock a later duplicate
+/// of the same piece.
+struct WriteSlot {
+    key: (usize, u32),
+}
+
+impl Drop for WriteSlot {
+    fn drop(&mut self) {
+        let mut slots = completion_slots().lock().unwrap();
+        if slots.remove(&self.key) {
+            completion_signal().notify_all();
+        }
+    }
 }
 
 impl Shared {
@@ -352,20 +403,35 @@ impl Shared {
 
     /// Remember a block arrived for a claimed piece (stale-claim tracking).
     ///
-    /// A completed piece is skipped so a late endgame duplicate cannot
-    /// resurrect an entry that [`complete_piece`](Self::complete_piece) removed.
+    /// Completion is detected through the claim entry instead of the `have`
+    /// bitfield: [`complete_piece`](Self::complete_piece) removes a piece's
+    /// entry when it keeps the piece, so a missing entry means the piece is
+    /// finished (or not claimed at all — only claimed pieces receive blocks,
+    /// since every session job starts at
+    /// [`note_claim`](Self::note_claim)). This keeps a whole mutex
+    /// acquisition off the per-block path; per received block only the claim
+    /// map is touched. A completed piece is still skipped, so a late endgame
+    /// duplicate cannot resurrect an entry that
+    /// [`complete_piece`](Self::complete_piece) removed — except within the
+    /// same check-then-insert window the previous `have`-based check already
+    /// had, since the check and the update were never atomic together.
     pub(super) fn note_block(&self, index: u32) {
-        if (index as usize) < self.num_pieces && !self.have.lock().unwrap().get(index as usize) {
-            let now = Instant::now();
-            let mut claimed = self.claimed.lock().unwrap();
-            let track = claimed.entry(index).or_insert_with(ClaimTrack::fresh);
-            track.last_block = now;
-            track.blocks += 1;
-            if track.blocks >= claim::CLAIM_RATE_WINDOW_BLOCKS {
-                // Enough progress: slide the rate window forward.
-                track.window = now;
-                track.blocks = 0;
-            }
+        if (index as usize) >= self.num_pieces {
+            return;
+        }
+        let now = Instant::now();
+        let mut claimed = self.claimed.lock().unwrap();
+        // No entry: the piece was completed (or is not claimed), so tracking
+        // progress for it would only resurrect a stale entry.
+        let Some(track) = claimed.get_mut(&index) else {
+            return;
+        };
+        track.last_block = now;
+        track.blocks += 1;
+        if track.blocks >= claim::CLAIM_RATE_WINDOW_BLOCKS {
+            // Enough progress: slide the rate window forward.
+            track.window = now;
+            track.blocks = 0;
         }
     }
 
@@ -399,42 +465,75 @@ impl Shared {
         remaining <= 4 || remaining * 100 <= self.num_pieces
     }
 
+    /// Store a verified piece and mark it have.
+    ///
+    /// The disk write runs outside the `have` lock: a whole piece write can
+    /// take many milliseconds, and `have` is touched per received block and
+    /// per uploaded block, so holding it over the write would serialise
+    /// every connection behind the disk. To keep the write safe, the piece
+    /// first reserves a per-piece write slot (see [`WriteSlot`]):
+    ///
+    /// - Only one copy of a piece is ever written. An endgame duplicate that
+    ///   completes while the write is in progress waits for the slot, then
+    ///   sees the `have` bit set and drops its copy — exactly the outcome
+    ///   the previous write-under-the-lock version produced, where the
+    ///   duplicate would have found the bit set on entering. A duplicate
+    ///   with different bytes can never overwrite the kept copy, so the
+    ///   recorded hashes always describe the bytes on disk.
+    /// - Ordering is unchanged: under one `have`-lock hold the piece bit is
+    ///   set, the kept copy's hashes are recorded, `remaining` drops and the
+    ///   claim entry is removed. A verifier that observes `finished` (or
+    ///   that every wanted piece is `have`) also observes the recorded
+    ///   hashes, and uploads only ever serve pieces that are `have`, so no
+    ///   partially written piece is ever read or advertised.
     pub(super) fn complete_piece(&self, piece: u32, data: &[u8]) -> io::Result<()> {
+        // A duplicate finished after the piece was already kept; drop the
+        // claim either way so no stale entry lingers. This needs no write
+        // slot, so it stays the cheap path for endgame duplicates.
+        if self.have.lock().unwrap().get(piece as usize) {
+            self.claimed.lock().unwrap().remove(&piece);
+            return Ok(());
+        }
+        // Own this piece's write slot for the whole completion; the guard
+        // releases it on every exit path, including storage errors.
+        let _slot = reserve_write_slot(self, piece);
+        // Re-check now that the slot is ours: a duplicate may have completed
+        // the piece while we waited for the previous writer.
+        if self.have.lock().unwrap().get(piece as usize) {
+            self.claimed.lock().unwrap().remove(&piece);
+            return Ok(());
+        }
+        self.storage
+            .lock()
+            .unwrap()
+            .write_at(piece as u64 * self.piece_length, data)?;
+        // Hashes of the kept copy, computed before the bookkeeping so the
+        // hashing does not run under the `have` lock either.
+        // Record the Merkle leaf only for the copy that is actually kept.
+        // A duplicate download in endgame can finish later with different
+        // bytes; recording it in `verify_piece` would overwrite the hash of
+        // the accepted piece and make the final root check fail.
+        let v2_leaf = self
+            .v2_pieces
+            .get(piece as usize)
+            .and_then(Option::as_ref)
+            .map(|entry| entry.compute(data));
+        // The SHA-1 of the kept copy: later BEP 30 uploads can prove it, and
+        // the final root check has every completed leaf. Only a piece that
+        // actually completed reaches this point, so an endgame duplicate can
+        // never replace it.
+        let sha_leaf = self.merkle_leaves.as_ref().map(|_| sha1::sha1(data));
         {
             let mut have = self.have.lock().unwrap();
-            if have.get(piece as usize) {
-                // A duplicate finished after the piece was already kept; drop
-                // the claim either way so no stale entry lingers.
-                drop(have);
-                self.claimed.lock().unwrap().remove(&piece);
-                return Ok(());
-            }
-            self.storage
-                .lock()
-                .unwrap()
-                .write_at(piece as u64 * self.piece_length, data)?;
             have.set(piece as usize);
-            // Record the Merkle leaf only for the copy that is actually kept.
-            // A duplicate download in endgame can finish later with different
-            // bytes; recording it in `verify_piece` would overwrite the hash of
-            // the accepted piece and make the final root check fail.
-            if let Some(entry) = self.v2_pieces.get(piece as usize).and_then(Option::as_ref) {
-                if let Some(recorded) = &self.v2_leaves {
-                    let computed = entry.compute(data);
-                    if let Some(slot) = recorded.lock().unwrap().get_mut(piece as usize) {
-                        *slot = Some(computed);
-                    }
+            if let (Some(recorded), Some(computed)) = (&self.v2_leaves, v2_leaf) {
+                if let Some(slot) = recorded.lock().unwrap().get_mut(piece as usize) {
+                    *slot = Some(computed);
                 }
             }
-            // Remember the SHA-1 of the kept copy: later BEP 30 uploads can
-            // prove it, and the final root check has every completed leaf.
-            // This happens under the `have` lock, before `remaining` drops, so
-            // a verifier that sees the download finished also sees the leaf.
-            // Only a piece that actually completed reaches this point, so an
-            // endgame duplicate can never replace it.
-            if let Some(recorded) = &self.merkle_leaves {
+            if let (Some(recorded), Some(hash)) = (&self.merkle_leaves, sha_leaf) {
                 if let Some(slot) = recorded.lock().unwrap().get_mut(piece as usize) {
-                    *slot = Some(sha1::sha1(data));
+                    *slot = Some(hash);
                 }
             }
             if self.wanted.get(piece as usize) {
