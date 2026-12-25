@@ -282,7 +282,14 @@ fn race_attempts(
                 }
                 return Some(Ok(pair));
             }
-            Ok((_, Err(error))) => failure = Some(error),
+            Ok((name, Err(error))) => {
+                if debug_enabled() {
+                    crate::ui::message(&format!(
+                        "  reb debug: {name} attempt failed: {error}"
+                    ));
+                }
+                failure = Some(error)
+            }
             Err(RecvTimeoutError::Timeout) => return Some(Err(deadline_error())),
             // Every attempt has finished without a winner.
             Err(RecvTimeoutError::Disconnected) => {
