@@ -144,6 +144,19 @@ pub(super) fn piece_segments(
     segments
 }
 
+/// HTTP client reused by every fetch on the calling thread.
+///
+/// Each web-seed worker keeps its own pooled agent, so consecutive piece
+/// fetches — and the per-segment range requests of one piece — reuse the
+/// TCP and TLS connections instead of paying a fresh handshake and slow
+/// start per request. The 30 s per-request timeouts are unchanged.
+fn worker_agent() -> ureq::Agent {
+    thread_local! {
+        static AGENT: ureq::Agent = ureq::AgentBuilder::new().build();
+    }
+    AGENT.with(Clone::clone)
+}
+
 /// Fetch one byte range from `url` into `out`.
 ///
 /// `start` is the offset within the file the URL serves. A server that
@@ -155,7 +168,8 @@ pub(super) fn fetch_range(url: &str, start: u64, out: &mut [u8]) -> Result<(), S
         return Ok(());
     }
     let end = start.saturating_add(length - 1);
-    let response = ureq::get(url)
+    let response = worker_agent()
+        .get(url)
         .set("Range", &format!("bytes={start}-{end}"))
         .timeout(Duration::from_secs(30))
         .call()
@@ -311,7 +325,8 @@ pub(super) fn fetch_piece_from_http_seed(
     shared: &Shared,
 ) -> Result<(), String> {
     let piece_url = http_seed_piece_url(url, &shared.info_hash, piece);
-    let response = ureq::get(&piece_url)
+    let response = worker_agent()
+        .get(&piece_url)
         .timeout(Duration::from_secs(30))
         .call()
         .map_err(|error| error.to_string())?;
