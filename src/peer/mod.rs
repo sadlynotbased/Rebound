@@ -10,7 +10,9 @@ pub mod wire;
 use crate::peer::handshake::{DHT_BIT, EXTENSION_BIT};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::time::Duration;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant};
 
 /// A peer connection, optionally MSE-encrypted or carried over uTP.
 // The uTP stream is much larger than the other variants, but it owns a whole
@@ -52,12 +54,16 @@ impl Write for PeerStream {
 }
 
 impl PeerStream {
+    /// Apply a read timeout to the underlying transport.
+    ///
+    /// For uTP this bounds each wait for the next chunk of application data
+    /// (the driver owns the transport, so a plain socket timeout cannot reach
+    /// it), which is how caller exchange timeouts apply to uTP-only peers.
     pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
         match self {
             PeerStream::Plain(stream) => stream.set_read_timeout(timeout),
             PeerStream::Encrypted(stream) => stream.set_read_timeout(timeout),
-            // The uTP driver enforces its own idle timeout.
-            PeerStream::Utp(_) => Ok(()),
+            PeerStream::Utp(stream) => stream.set_read_timeout(timeout),
         }
     }
 }
@@ -139,6 +145,133 @@ fn connect_inner(
         peer_id,
         timeout.min(Duration::from_secs(10)),
     )
+}
+
+/// Upper bound on one MSE attempt inside the race.
+///
+/// A peer that does not answer the encryption handshake should not dominate
+/// the race, but the cap never extends the caller's budget: the attempt gets
+/// the smaller of the two.
+const MSE_TIMEOUT_CAP: Duration = Duration::from_secs(8);
+
+/// Upper bound on one uTP attempt inside the race, for the same reason as
+/// [`MSE_TIMEOUT_CAP`].
+const UTP_TIMEOUT_CAP: Duration = Duration::from_secs(10);
+
+/// One raced transport attempt: connect, exchange handshakes, return the
+/// stream or the error that stopped it.
+type Attempt = Box<dyn FnOnce() -> io::Result<(PeerStream, handshake::Handshake)> + Send>;
+
+/// Run `attempts` concurrently and keep the first successful handshake.
+///
+/// Every attempt runs on its own thread, so each transport gets its whole
+/// budget at the same time instead of serialising three timeouts. The race is
+/// bounded to the transports listed here — at most two TCP sockets and one
+/// UDP socket per address — and each attempt ends within its own budget: its
+/// socket read timeouts expire, its uTP handshake read deadline fires (see
+/// [`connect_utp`]), and a losing stream is closed without a drain wait (see
+/// [`utp::UtpStream::abort`]). Losing threads are detached, so a winner
+/// returns immediately while slower attempts finish in the background.
+///
+/// Returns `Ok` as soon as one attempt completes a handshake, `Err` when the
+/// deadline passes or every attempt fails (the last error is reported), and
+/// `None` only when no attempt thread could be spawned at all, which lets the
+/// caller fall back to the serial path.
+fn race_attempts(
+    deadline: Instant,
+    attempts: Vec<(&'static str, Attempt)>,
+) -> Option<io::Result<(PeerStream, handshake::Handshake)>> {
+    let (sender, receiver) =
+        mpsc::channel::<(&'static str, io::Result<(PeerStream, handshake::Handshake)>)>();
+    let mut spawned = 0usize;
+    for (name, attempt) in attempts {
+        let sender = sender.clone();
+        let spawned_attempt = thread::Builder::new()
+            .name(format!("peer-connect-{name}"))
+            .spawn(move || match attempt() {
+                Ok(pair) => {
+                    if let Err(send_error) = sender.send((name, Ok(pair))) {
+                        // The race is already decided: close the leftover
+                        // connection instead of keeping it half-alive. The
+                        // message comes back in the error.
+                        if let Ok(pair) = send_error.0 .1 {
+                            discard(pair.0);
+                        }
+                    }
+                }
+                Err(error) => {
+                    let _ = sender.send((name, Err(error)));
+                }
+            });
+        if let Ok(handle) = spawned_attempt {
+            // Losers are not waited for: they end within their own budget,
+            // and the winner must not pay for them.
+            drop(handle);
+            spawned += 1;
+        }
+        // A failed spawn drops the closure with its sender clone, so the
+        // channel still closes once every surviving attempt is done.
+    }
+    drop(sender);
+    if spawned == 0 {
+        return None;
+    }
+
+    let mut failure: Option<io::Error> = None;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Some(Err(deadline_error()));
+        }
+        match receiver.recv_timeout(remaining) {
+            Ok((name, Ok(pair))) => {
+                if debug_enabled() {
+                    crate::ui::message(&format!(
+                        "  reb debug: connect won by {name} with {:.3} s left in the budget",
+                        remaining.as_secs_f64()
+                    ));
+                }
+                return Some(Ok(pair));
+            }
+            Ok((_, Err(error))) => failure = Some(error),
+            Err(RecvTimeoutError::Timeout) => return Some(Err(deadline_error())),
+            // Every attempt has finished without a winner.
+            Err(RecvTimeoutError::Disconnected) => {
+                return Some(Err(failure.unwrap_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "peer connect: no transport answered",
+                    )
+                })));
+            }
+        }
+    }
+}
+
+/// The error a race reports when its deadline passes without a handshake.
+fn deadline_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        "peer connect raced past its deadline",
+    )
+}
+
+/// Whether `REB_DEBUG` is set: connect-path diagnostics stay silent unless
+/// the user asks for them.
+fn debug_enabled() -> bool {
+    std::env::var_os("REB_DEBUG").is_some()
+}
+
+/// Close a losing attempt's stream.
+///
+/// uTP streams are told to skip their graceful drain: a handshake that never
+/// completed has no data worth delivering, so the driver sends its FIN on the
+/// next tick instead of waiting for the idle timeout.
+fn discard(stream: PeerStream) {
+    if let PeerStream::Utp(stream) = &stream {
+        stream.abort();
+    }
+    drop(stream);
 }
 
 /// Send the handshake, choosing the v2 form when a full hash is known.
