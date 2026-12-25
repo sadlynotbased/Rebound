@@ -254,3 +254,26 @@ fn announce_routes_peers_while_a_slow_tracker_is_pending() {
     fast_server.join().unwrap();
     slow_server.join().unwrap();
 }
+
+#[test]
+fn metadata_fetch_gives_up_once_discovery_ends_without_addresses() {
+    let router = Arc::new(PeerRouter::new());
+    // Discovery is over and nothing was found: the workers must exit instead
+    // of polling until the deadline.
+    router.channel_closed();
+    let started = Instant::now();
+    let result = fetch_metadata(
+        &router,
+        &[7; 20],
+        None,
+        &[7; 20],
+        Duration::from_secs(60),
+        2,
+    );
+    assert!(result.is_err());
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "metadata fetch lingered {:?} with no peers to try",
+        started.elapsed()
+    );
+}

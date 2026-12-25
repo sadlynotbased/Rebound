@@ -467,10 +467,11 @@ fn run_source_inner(
     // Peer discovery streams into one channel; a forwarder hands each new
     // address to the metadata fetcher (and later the download pool) the moment
     // it arrives, so connecting starts while the DHT lookup is still running.
+    // Every discovery thread holds its own sender, so the channel closes as
+    // soon as the last one is done: metadata workers then know the stream is
+    // over and give up instead of polling until the deadline. Later peer
+    // refreshes go straight to the download pool, not through this channel.
     let (peer_tx, peer_rx) = mpsc::channel::<SocketAddr>();
-    // Held until `run_source` returns so discovery keeps feeding the pool for
-    // as long as the download runs (and seeding, when asked for).
-    let _keepalive = peer_tx.clone();
     let router = Arc::new(PeerRouter::new());
     {
         let router = Arc::clone(&router);
