@@ -92,6 +92,18 @@ pub(super) fn dup_claims() -> &'static Mutex<DupClaims> {
     CLAIMS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
+/// Pieces that failed hash verification per download, keyed by
+/// [`shared_key`].
+///
+/// The supervisor (`workers.rs`) reads the counter to tell a corrupt loop
+/// apart (blocks keep arriving, pieces never complete) from an ordinary
+/// slow download, and gives up or refreshes sooner than the idle timeout.
+/// Leftover counts of a recycled address are absorbed: the supervisor arms
+/// its observation with the count the download already carries.
+fn verify_failure_counts() -> &'static Mutex<BTreeMap<usize, u64>> {
+    static COUNTS: OnceLock<Mutex<BTreeMap<usize, u64>>> = OnceLock::new();
+    COUNTS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
 pub(super) struct Shared {
     pub(super) info_hash: [u8; 20],
     /// BEP 27: only tracker-provided peers are allowed, so PEX and DHT are off.
@@ -221,7 +233,21 @@ impl Shared {
     /// the piece is accepted provisionally. Without per-piece hashes (a Merkle
     /// torrent from a magnet link) the v1 SHA-1 is accepted provisionally and
     /// recorded for the final root check, then confirmed at completion.
+    ///
+    /// Failures are counted (see [`Shared::verify_failures`]) so the
+    /// supervisor can tell a corrupt loop — blocks keep arriving, pieces
+    /// never complete — from an ordinary slow download.
     pub(super) fn verify_piece(&self, index: u32, data: &[u8]) -> bool {
+        let valid = self.piece_matches_hash(index, data);
+        if !valid {
+            self.note_verify_failure();
+        }
+        valid
+    }
+
+    /// The hash check behind [`verify_piece`](Self::verify_piece), without
+    /// the failure accounting.
+    fn piece_matches_hash(&self, index: u32, data: &[u8]) -> bool {
         let entry = self.v2_pieces.get(index as usize).and_then(Option::as_ref);
         if let Some(entry) = entry {
             let computed = entry.compute(data);
@@ -553,9 +579,31 @@ impl Shared {
         }
     }
 
+    /// Count one piece that failed verification.
+    ///
+    /// Rare by definition (a failing stream is either a bad peer or a
+    /// corrupt source), so the mutex here costs nothing on the hot path —
+    /// only verified pieces reach it.
+    fn note_verify_failure(&self) {
+        *verify_failure_counts()
             .lock()
             .unwrap()
-            .insert(index, ClaimTrack::fresh());
+            .entry(shared_key(self))
+            .or_insert(0) += 1;
+    }
+
+    /// How many pieces have failed verification in this download so far.
+    ///
+    /// The supervisor compares this against its observation mark to detect
+    /// a verify-fail → requeue → re-claim loop, where blocks keep arriving
+    /// and every connection looks alive while no piece ever completes.
+    pub(super) fn verify_failures(&self) -> u64 {
+        verify_failure_counts()
+            .lock()
+            .unwrap()
+            .get(&shared_key(self))
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Claimed pieces with their progress trackers, stalest first.
