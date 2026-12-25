@@ -901,6 +901,23 @@ pub(super) fn announce_all(
     announce_all_streaming(trackers, info_hash, peer_id, port, left, &|_| {})
 }
 
+/// Connect budget per peer during the metadata fetch.
+///
+/// Shorter than the download's per-peer timeout on purpose: a peer that needs
+/// many seconds just to finish TCP, MSE and the handshake will not serve
+/// metadata quickly either, and holding the worker slot for it delays the
+/// peers that can. The budget covers `peer::connect_with_handshake`'s three
+/// serialized transport attempts (MSE, plain, uTP).
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Per-read timeout once a metadata peer is connected.
+///
+/// A peer that has already completed the handshake proved it can answer, so
+/// it gets a little more slack than an unconnected one — but it must keep
+/// making progress within this window. It applies per read rather than per
+/// exchange, so a peer streaming pieces steadily is never cut off, while a
+/// peer that stalls after connecting frees its worker for the next address.
+const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(6);
+
 /// Fetch metadata from peers as discovery finds them; the first success wins.
 ///
 /// Workers pull addresses from `router` — which the discovery threads keep
@@ -928,7 +945,7 @@ pub(super) fn fetch_metadata(
         std::collections::BTreeMap::<String, usize>::new(),
     ));
     let (sender, receiver) = mpsc::channel();
-    let worker_timeout = Duration::from_secs(8);
+    let worker_timeout = CONNECT_TIMEOUT;
     let workers = worker_limit.max(1);
     let info_hash_v2 = info_hash_v2.copied();
     // The address stream pauses between DHT rounds, so workers poll instead
@@ -1003,6 +1020,11 @@ pub(super) fn fetch_metadata(
                     continue;
                 }
                 extension.fetch_add(1, Ordering::Relaxed);
+                // Stalled peers must not hold the worker slot until the
+                // connect timeout expires: cap each read of the extension
+                // handshake and metadata exchange instead. uTP streams
+                // enforce their own idle timeout, so failures here are fine.
+                let _ = stream.set_read_timeout(Some(EXCHANGE_TIMEOUT));
                 let fetched = match info_hash_v2 {
                     Some(hash) => metadata::fetch_v2(&mut stream, &hash),
                     None => metadata::fetch(&mut stream, &info_hash),

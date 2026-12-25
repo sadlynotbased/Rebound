@@ -4,6 +4,7 @@ use super::merkle::sha256;
 use super::types::MetadataError;
 use crate::peer::{extension, wire};
 use crate::sha1;
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 
 /// Metadata is transferred in 16 KiB pieces.
@@ -11,7 +12,19 @@ pub const METADATA_PIECE_SIZE: usize = 16 * 1024;
 /// Refuse absurd metadata sizes from peers.
 pub const MAX_METADATA_SIZE: usize = 16 * 1024 * 1024;
 /// How many metadata requests to keep in flight.
-const REQUEST_WINDOW: usize = 4;
+///
+/// Large torrents carry info dictionaries of several megabytes (hundreds of
+/// 16 KiB pieces), so a shallow window pays one round trip per few pieces and
+/// stretches the fetch out to many seconds. A deep window keeps the peer's
+/// pipe full; 32 outstanding pieces bound our own buffering at 512 KiB.
+const REQUEST_WINDOW: usize = 32;
+/// How many times one piece may be re-requested after a reject.
+///
+/// Peers reject requests they cannot answer right away (rate limiting, a busy
+/// metadata queue); re-asking instead of dropping the connection recovers the
+/// exchange, and the cap turns a peer that refuses a piece for good into a
+/// normal failure.
+const MAX_REJECTS_PER_PIECE: u8 = 3;
 
 /// Fetch and verify a v1 info dictionary from a connected peer.
 pub fn fetch(
@@ -69,13 +82,27 @@ fn fetch_verified(
     let piece_count = size.div_ceil(METADATA_PIECE_SIZE);
     let mut metadata = vec![0u8; size];
     let mut received = vec![false; piece_count];
+    // Rejects per piece so far; a piece past the cap fails the exchange.
+    let mut rejects = vec![0u8; piece_count];
+    // The next piece never requested before (fresh pieces are preferred
+    // over retries, because they make new progress).
     let mut next_piece = 0usize;
+    // Pieces rejected once and waiting to be re-requested.
+    let mut retry: VecDeque<u32> = VecDeque::new();
     let mut received_count = 0usize;
+    let mut outstanding = 0usize;
 
-    while next_piece < piece_count && next_piece < REQUEST_WINDOW {
-        request_piece(stream, ut_metadata, next_piece as u32)?;
-        next_piece += 1;
-    }
+    // Pipeline the fetch: fill the request window before waiting for any
+    // answer, then keep it full as data arrives, so the round-trip count is
+    // `piece_count / REQUEST_WINDOW` instead of `piece_count`.
+    fill_window(
+        stream,
+        ut_metadata,
+        piece_count,
+        &mut next_piece,
+        &mut retry,
+        &mut outstanding,
+    )?;
 
     while received_count < piece_count {
         match wire::read_message(stream)? {
@@ -101,13 +128,38 @@ fn fetch_verified(
                         metadata[begin..begin + expected].copy_from_slice(&data);
                         received[index] = true;
                         received_count += 1;
-                        if next_piece < piece_count {
-                            request_piece(stream, ut_metadata, next_piece as u32)?;
-                            next_piece += 1;
-                        }
+                        outstanding = outstanding.saturating_sub(1);
+                        fill_window(
+                            stream,
+                            ut_metadata,
+                            piece_count,
+                            &mut next_piece,
+                            &mut retry,
+                            &mut outstanding,
+                        )?;
                     }
                     extension::MetadataMessage::Reject { piece } => {
-                        return Err(MetadataError::Rejected(piece))
+                        let index = piece as usize;
+                        if index < piece_count && !received[index] {
+                            // Re-request the piece later, bounded: a peer
+                            // that keeps refusing it fails the exchange
+                            // instead of looping forever.
+                            let count = &mut rejects[index];
+                            *count = count.saturating_add(1);
+                            if *count > MAX_REJECTS_PER_PIECE {
+                                return Err(MetadataError::Rejected(piece));
+                            }
+                            retry.push_back(piece);
+                        }
+                        outstanding = outstanding.saturating_sub(1);
+                        fill_window(
+                            stream,
+                            ut_metadata,
+                            piece_count,
+                            &mut next_piece,
+                            &mut retry,
+                            &mut outstanding,
+                        )?;
                     }
                     extension::MetadataMessage::Request { .. } => {}
                 }
@@ -121,6 +173,34 @@ fn fetch_verified(
         return Err(MetadataError::HashMismatch);
     }
     Ok(metadata)
+}
+
+/// Request metadata pieces until `REQUEST_WINDOW` are outstanding.
+///
+/// Fresh pieces are requested first; only when every piece has been asked
+/// once do previously rejected ones get retried.
+fn fill_window(
+    stream: &mut impl Write,
+    ut_metadata: u8,
+    piece_count: usize,
+    next_piece: &mut usize,
+    retry: &mut VecDeque<u32>,
+    outstanding: &mut usize,
+) -> Result<(), MetadataError> {
+    while *outstanding < REQUEST_WINDOW {
+        let piece = if *next_piece < piece_count {
+            let piece = *next_piece;
+            *next_piece += 1;
+            piece as u32
+        } else if let Some(piece) = retry.pop_front() {
+            piece
+        } else {
+            break;
+        };
+        request_piece(stream, ut_metadata, piece)?;
+        *outstanding += 1;
+    }
+    Ok(())
 }
 
 fn request_piece(
