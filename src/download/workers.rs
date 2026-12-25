@@ -1,5 +1,12 @@
 use super::*;
 
+/// Run the connection supervisor until the download finishes.
+///
+/// Dialing is deliberately unthrottled: every pool entry whose retry backoff
+/// has expired is dialled in the same pass, until the peer cap is reached, so
+/// a fresh announce turns into connections immediately and a burst of dials
+/// at start shortens the time to full speed. Failed dials go back to the pool
+/// with their exponential backoff unchanged (see `PeerPool::worker_finished`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_workers(
     shared: Arc<Shared>,
@@ -13,6 +20,12 @@ pub(super) fn run_workers(
     duplicates: Arc<DuplicateGuard>,
 ) {
     let mut last_refresh = Instant::now() - options.refresh_interval;
+    // Verification-failure observation, armed with the count this download
+    // already carries (the counter is process-wide per download).
+    let mut failures = FailureMark {
+        failures: shared.verify_failures(),
+        at: Instant::now(),
+    };
     // REB_DEBUG only: watch what limits throughput while the download runs.
     // The handle is dropped on purpose: the reporter exits when the download
     // finishes, and a slow exit must not hold up the summary.
@@ -24,7 +37,8 @@ pub(super) fn run_workers(
         if shared.finished.load(Ordering::Relaxed) {
             break;
         }
-        if shared.last_progress.lock().unwrap().elapsed() > options.idle_timeout {
+        let last_completion = *shared.last_progress.lock().unwrap();
+        if last_completion.elapsed() > options.idle_timeout {
             ui::message(&format!(
                 "  no progress for {:?}, giving up",
                 options.idle_timeout
@@ -64,11 +78,27 @@ pub(super) fn run_workers(
         }
 
         // Nothing connected, or connected peers have completed nothing for
-        // a while (every one of them stalled): re-query trackers and the
-        // DHT, so a download continues after a network switch or outage and
-        // a stalled tail can still be introduced to a peer holding the
-        // missing pieces.
-        let stalled = shared.last_progress.lock().unwrap().elapsed() >= STALLED_REFRESH;
+        // a while (every one of them stalled), or pieces keep failing
+        // verification without a completion (a corrupt stream): re-query
+        // trackers and the DHT, so a download continues after a network
+        // switch or outage and a stalled or poisoned tail can still be
+        // introduced to a peer holding the missing pieces.
+        let signal = failure_signal(
+            &mut failures,
+            shared.verify_failures(),
+            last_completion,
+            Instant::now(),
+        );
+        if matches!(signal, FailureSignal::Fatal) {
+            ui::message(&format!(
+                "  {} more piece(s) failed verification with no completion for {:?}, giving up",
+                shared.verify_failures() - failures.failures,
+                CORRUPT_LOOP_WINDOW,
+            ));
+            break;
+        }
+        let stalled = last_completion.elapsed() >= STALLED_REFRESH
+            || matches!(signal, FailureSignal::Suspect);
         if refresh_due(
             state.active,
             stalled,
@@ -134,6 +164,77 @@ pub(super) fn run_workers(
 /// download used to re-announce only while nothing was connected at all, so
 /// a tail held by dead connections never refreshed.
 const STALLED_REFRESH: Duration = Duration::from_secs(2 * 60);
+
+/// Verify failures that must pile up, with no completion, before the
+/// supervisor declares a corrupt loop.
+///
+/// A peer that keeps sending blocks that fail the piece hash loops
+/// verify-fail → requeue → re-claim: blocks keep arriving, so the download
+/// looks alive everywhere else, and it would otherwise only end at the
+/// fifteen-minute idle timeout. A normal download completes pieces between
+/// failures (each completion re-arms the observation), so this threshold is
+/// only reachable when the data stream is going nowhere.
+const CORRUPT_LOOP_FAILURES: u64 = 8;
+
+/// How long the supervisor waits for a completion before enough failures
+/// without one mean the download gives up. The idle timeout stays the final
+/// safety net; this only ends a download that is provably stuck sooner.
+const CORRUPT_LOOP_WINDOW: Duration = Duration::from_secs(2 * 60);
+
+/// Failures without a completion that mark the pool as stalled (so
+/// trackers and the DHT are asked for fresh peers) before the give-up
+/// threshold is reached.
+const CORRUPT_SUSPECT_FAILURES: u64 = 2;
+/// How long the stalled-suspect mark needs to age before it triggers the
+/// refresh.
+const CORRUPT_SUSPECT_WINDOW: Duration = Duration::from_secs(30);
+
+/// What the supervisor should do about the failure counter it just read.
+enum FailureSignal {
+    /// Keep going.
+    None,
+    /// Failures are piling up with no completion: treat the pool as stalled
+    /// and refresh peers sooner.
+    Suspect,
+    /// A corrupt loop: give up on the download.
+    Fatal,
+}
+
+/// The supervisor's observation point of the verify-failure counter.
+struct FailureMark {
+    failures: u64,
+    at: Instant,
+}
+
+/// Judge the failure counter against the mark.
+///
+/// Any completion after the mark re-arms it (the stream is moving, whatever
+/// failed before). With no completion since the mark, enough new failures
+/// over [`CORRUPT_LOOP_WINDOW`] are a [`FailureSignal::Fatal`] corrupt loop,
+/// and fewer over [`CORRUPT_SUSPECT_WINDOW`] merely a
+/// [`FailureSignal::Suspect`] stalled pool.
+fn failure_signal(
+    mark: &mut FailureMark,
+    failures: u64,
+    last_completion: Instant,
+    now: Instant,
+) -> FailureSignal {
+    if last_completion > mark.at {
+        *mark = FailureMark { failures, at: now };
+        return FailureSignal::None;
+    }
+    if failures >= mark.failures + CORRUPT_LOOP_FAILURES
+        && now.duration_since(mark.at) >= CORRUPT_LOOP_WINDOW
+    {
+        return FailureSignal::Fatal;
+    }
+    if failures >= mark.failures + CORRUPT_SUSPECT_FAILURES
+        && now.duration_since(mark.at) >= CORRUPT_SUSPECT_WINDOW
+    {
+        return FailureSignal::Suspect;
+    }
+    FailureSignal::None
+}
 
 /// Whether the pool should ask trackers and the DHT for peers again.
 ///
@@ -229,5 +330,71 @@ mod tests {
             Duration::from_secs(60),
             Duration::from_secs(30)
         ));
+    }
+
+    /// A mark observed `age` ago, with `last_completion` at the mark.
+    fn mark_at(age: Duration) -> FailureMark {
+        let at = Instant::now() - age;
+        FailureMark { failures: 0, at }
+    }
+
+    #[test]
+    fn a_completion_re_arms_the_failure_observation() {
+        let mut mark = mark_at(CORRUPT_LOOP_WINDOW + Duration::from_secs(60));
+        // A piece completed after the mark: whatever failed before does not
+        // count against the download.
+        let signal = failure_signal(&mut mark, 50, Instant::now(), Instant::now());
+        assert!(matches!(signal, FailureSignal::None));
+        assert_eq!(mark.failures, 50);
+        assert!(mark.at.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn enough_failures_without_a_completion_end_the_download() {
+        let mut mark = mark_at(CORRUPT_LOOP_WINDOW);
+        let last_completion = mark.at;
+        let signal = failure_signal(
+            &mut mark,
+            CORRUPT_LOOP_FAILURES,
+            last_completion,
+            Instant::now(),
+        );
+        assert!(matches!(signal, FailureSignal::Fatal));
+    }
+
+    #[test]
+    fn few_failures_without_a_completion_only_mark_the_pool_stalled() {
+        let mut mark = mark_at(CORRUPT_SUSPECT_WINDOW);
+        let last_completion = mark.at;
+        let signal = failure_signal(
+            &mut mark,
+            CORRUPT_SUSPECT_FAILURES,
+            last_completion,
+            Instant::now(),
+        );
+        assert!(matches!(signal, FailureSignal::Suspect));
+    }
+
+    #[test]
+    fn failures_within_the_observation_window_are_not_a_loop_yet() {
+        let mut mark = mark_at(Duration::from_secs(10));
+        let last_completion = mark.at;
+        let signal = failure_signal(
+            &mut mark,
+            CORRUPT_LOOP_FAILURES,
+            last_completion,
+            Instant::now(),
+        );
+        assert!(matches!(signal, FailureSignal::None));
+    }
+
+    #[test]
+    fn a_failure_count_that_never_moves_is_never_a_loop() {
+        // Blocks arriving and pieces completing normally: the counter never
+        // passes the threshold, however long the download runs.
+        let mut mark = mark_at(CORRUPT_LOOP_WINDOW * 10);
+        let last_completion = mark.at;
+        let signal = failure_signal(&mut mark, 1, last_completion, Instant::now());
+        assert!(matches!(signal, FailureSignal::None));
     }
 }
