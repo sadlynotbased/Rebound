@@ -25,6 +25,61 @@ fn streaming_matches_one_shot() {
         streamed.update(chunk);
     }
     assert_eq!(streamed.finalize(), sha1(&data));
+
+    // A megabyte hashed in odd-sized chunks, compared against the one-shot
+    // wrapper (which may take the hardware accelerated path).
+    let large = vec![b'a'; 1_000_000];
+    let mut streamed = Sha1::new();
+    for chunk in large.chunks(4097) {
+        streamed.update(chunk);
+    }
+    assert_eq!(streamed.finalize(), sha1(&large));
+}
+
+#[test]
+fn throughput_16_mib() {
+    let data = vec![0x5au8; 16 * 1024 * 1024];
+    let start = std::time::Instant::now();
+    let digest = sha1(&data);
+    let elapsed = start.elapsed();
+    let mib_per_second = data.len() as f64 / 1024.0 / 1024.0 / elapsed.as_secs_f64();
+    println!("sha1 16 MiB in {elapsed:?} ({mib_per_second:.1} MiB/s)");
+    assert_eq!(
+        hex(digest),
+        "3d2f944147e55118285aa27b67775aa8d91458ee",
+        "0x5a repeated 16 MiB"
+    );
+}
+
+#[test]
+fn rfc_3174_vectors() {
+    assert_eq!(
+        hex(sha1(
+            b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+        )),
+        "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+    );
+    let million = vec![b'a'; 1_000_000];
+    assert_eq!(
+        hex(sha1(&million)),
+        "34aa973cd4c4daa4f61eeb2bdbad27316534016f"
+    );
+}
+
+#[test]
+fn hardware_path_matches_scalar() {
+    // The one-shot wrapper dispatches to the x86 SHA extensions when
+    // available; cross-check it against the portable streaming
+    // implementation across many block counts and tail sizes.
+    let data: Vec<u8> = (0..100_000u32)
+        .map(|value| (value * 7 % 256) as u8)
+        .collect();
+    for length in (0..600).chain([1024, 4096, 65_535, 100_000]) {
+        let mut hasher = Sha1::new();
+        hasher.update(&data[..length]);
+        let expected = hasher.finalize();
+        assert_eq!(sha1(&data[..length]), expected, "length {length}");
+    }
 }
 
 #[test]

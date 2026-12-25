@@ -262,7 +262,17 @@ impl Default for Sha1 {
 }
 
 /// Convenience wrapper for hashing a single buffer.
+///
+/// This is the download hot path: every completed piece is verified with one
+/// call over the whole piece buffer. On x86_64 processors with the SHA
+/// extensions it dispatches to the hardware accelerated block compression;
+/// otherwise the portable implementation below is used.
 pub fn sha1(data: &[u8]) -> [u8; 20] {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("sha") {
+        return sha1_hardware(data);
+    }
+
     let mut hasher = Sha1::new();
     hasher.update(data);
     hasher.finalize()
