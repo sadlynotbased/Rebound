@@ -138,6 +138,44 @@ fn rendezvous_reports_spec_errors() {
     );
 }
 
+/// Dialing is unthrottled: every entry whose retry backoff has expired is
+/// handed out in one pass, so a burst of dials at start (and after a fresh
+/// announce) shortens the time to full speed. Entries still backing off are
+/// not handed out early.
+#[test]
+fn take_ready_hands_out_every_due_entry_for_the_dial_burst() {
+    let mut state = PoolState {
+        pending: Vec::new(),
+        seen: BTreeSet::new(),
+        connected: BTreeMap::new(),
+        active: 0,
+    };
+    for index in 0..5u16 {
+        PeerPool::push(&mut state, socket("10.0.0.1", 1000 + index));
+    }
+    let pool = PeerPool::new(&[], Duration::from_secs(10));
+    let mut dialled = Vec::new();
+    while let Some(entry) = pool.take_ready(&mut state) {
+        dialled.push(entry.address);
+    }
+    // All five were ready (retry_at is due on arrival): a full burst.
+    assert_eq!(dialled.len(), 5);
+    // A failed dial goes back with an exponentially growing backoff, and the
+    // supervisor waits exactly for it instead of polling.
+    pool.worker_finished(socket("10.0.0.1", 1000), 1, false);
+    let state = pool.state.lock().unwrap();
+    let retry = state
+        .pending
+        .iter()
+        .find(|entry| entry.address == socket("10.0.0.1", 1000))
+        .unwrap();
+    assert!(retry.retry_at > Instant::now());
+    // The supervisor's wait ends when the backoff does: attempts = 2 at
+    // base 10 s is a 40 s delay, and the wait is that minus clock skew only.
+    let wait = pool.next_retry_in(&state).unwrap();
+    assert!(wait > Duration::from_secs(39) && wait <= Duration::from_secs(40));
+}
+
 #[test]
 fn udp_holepunch_detects_a_reply() {
     let responder = UdpSocket::bind("127.0.0.1:0").unwrap();
