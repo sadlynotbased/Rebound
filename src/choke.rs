@@ -10,7 +10,18 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// Regular unchoke slots (in addition to the optimistic one).
+///
+/// The base follows the common eight-plus-optimistic pattern. On a fast
+/// link with many interested peers the rechoke widens the count (see
+/// [`State::rechoke`]): more unchoke slots spread our upload over more
+/// peers, which buys reciprocity — and therefore download speed — from
+/// more of the swarm than eight fixed slots can reach.
 const REGULAR_SLOTS: usize = 8;
+/// One extra regular slot per this many interested peers beyond the base.
+const INTERESTED_PER_EXTRA_SLOT: usize = 16;
+/// Upper bound for the widened regular slot count, so a huge swarm cannot
+/// thin any single peer's upload below usefulness.
+const MAX_REGULAR_SLOTS: usize = 16;
 /// How often the ranking is recomputed.
 const RECHOKE_INTERVAL: Duration = Duration::from_secs(10);
 /// How long the optimistic slot is kept before rotating.
@@ -65,6 +76,12 @@ impl State {
             record.last_downloaded = record.downloaded;
         }
 
+        // Widen the slots with the swarm: every INTERESTED_PER_EXTRA_SLOT
+        // interested peers beyond the base adds one regular slot, capped so
+        // no peer's share thins out. Small swarms keep the plain count, and
+        // the ranking and optimistic rotation below are unchanged.
+        let slots = (slots + ranking.len().saturating_sub(slots) / INTERESTED_PER_EXTRA_SLOT)
+            .min(MAX_REGULAR_SLOTS);
         let mut unchoked: HashSet<u64> = ranking.iter().take(slots).map(|(id, _)| *id).collect();
 
         if let Some(optimistic) = self.optimistic {
