@@ -218,9 +218,11 @@ impl Session {
         timeout: Duration,
     ) -> io::Result<()> {
         // Poll both families in short slices so neither socket starves the
-        // other while a query is outstanding.
+        // other while a query is outstanding. A small slice also lets the
+        // lookup loop refill its concurrency window promptly on an idle
+        // family instead of stalling behind the busy one.
         let slice = timeout
-            .min(Duration::from_millis(50))
+            .min(Duration::from_millis(25))
             .max(Duration::from_millis(1));
         let mut buffer = [0u8; 4096];
         if let Some((size, from)) = recv_one(&self.socket, &mut buffer, slice)? {

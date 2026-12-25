@@ -340,6 +340,105 @@ pub(super) fn drain(
     Ok(())
 }
 
+/// Send a `get_peers` query to `address`, returning its transaction id.
+///
+/// `None` means no socket exists for the address family, so nothing was sent
+/// and nothing should be marked outstanding.
+fn fire_get_peers(
+    session: &mut Session,
+    address: SocketAddr,
+    info_hash: &[u8; 20],
+    scrape: bool,
+) -> io::Result<Option<u32>> {
+    let transaction = session.next_transaction();
+    let id = session.id_for(address).to_vec();
+    let Some(socket) = session.socket_for(address) else {
+        return Ok(None);
+    };
+    let mut args = vec![
+        ("id", Value::bytes(id)),
+        ("info_hash", Value::bytes(info_hash.to_vec())),
+    ];
+    if scrape {
+        args.push(("scrape", Value::int(1)));
+    }
+    send_query(socket, address, transaction, "get_peers", args)?;
+    Ok(Some(transaction))
+}
+
+/// Send a BEP 44 `get` query to `address`, returning its transaction id.
+///
+/// Like [`fire_get_peers`], `None` means nothing was sent.
+fn fire_get(
+    session: &mut Session,
+    address: SocketAddr,
+    target: &[u8; 20],
+    since: Option<i64>,
+    topic: Option<&[u8; 20]>,
+) -> io::Result<Option<u32>> {
+    let transaction = session.next_transaction();
+    let id = session.id_for(address).to_vec();
+    let Some(socket) = session.socket_for(address) else {
+        return Ok(None);
+    };
+    let mut args = vec![
+        ("id", Value::bytes(id)),
+        ("target", Value::bytes(target.to_vec())),
+    ];
+    if let Some(since) = since {
+        args.push(("seq", Value::int(since)));
+    }
+    send_topic_query(socket, address, transaction, "get", args, topic)?;
+    Ok(Some(transaction))
+}
+
+/// The queries a lookup has fired and is still waiting on.
+///
+/// `pending` is the transaction-id map [`Session::receive`] validates
+/// responses against. `sent` remembers when each query went out so
+/// [`Outstanding::expire`] can retire a non-responsive node instead of
+/// letting it hold a concurrency slot until the lookup deadline.
+#[derive(Default)]
+struct Outstanding {
+    pending: HashMap<u32, SocketAddr>,
+    sent: HashMap<u32, Instant>,
+}
+
+impl Outstanding {
+    /// Remember a fired query by its transaction id and send time.
+    fn insert(&mut self, transaction: u32, address: SocketAddr) {
+        self.pending.insert(transaction, address);
+        self.sent.insert(transaction, Instant::now());
+    }
+
+    fn len(&self) -> usize {
+        self.pending.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    /// Drop queries that have waited past `timeout` for their response.
+    ///
+    /// A short per-query timeout with a retry on other nodes beats a long
+    /// wait: the freed slot goes to the next closest candidate at once. A
+    /// late response is ignored exactly as before, because its transaction
+    /// id no longer matches anything.
+    fn expire(&mut self, timeout: Duration) {
+        let dead: Vec<u32> = self
+            .sent
+            .iter()
+            .filter(|(_, sent)| sent.elapsed() >= timeout)
+            .map(|(transaction, _)| *transaction)
+            .collect();
+        for transaction in dead {
+            self.sent.remove(&transaction);
+            self.pending.remove(&transaction);
+        }
+    }
+}
+
 /// Pick up to `ALPHA` unqueried addresses, bootstrap nodes first and then the
 /// known nodes closest to `target`.
 pub(super) fn lookup_candidates(

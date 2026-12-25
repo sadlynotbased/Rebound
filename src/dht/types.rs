@@ -11,8 +11,16 @@ use std::time::{Duration, Instant};
 
 /// Nodes kept per lookup / returned per response.
 pub(super) const K: usize = 8;
-/// Parallel queries per round.
+/// Candidates fetched per refill of the lookup window.
 pub(super) const ALPHA: usize = 5;
+/// Outstanding queries a lookup keeps in flight.
+///
+/// This is the fan-out of the pipelined lookup: as soon as a response (or an
+/// expiry) frees a slot, the closest unqueried candidate fills it. A window
+/// driven by responses paces the send rate at the network's own speed and
+/// walks the DHT faster than fixed paced rounds, while staying far from a
+/// burst that would trip remote rate limiters.
+pub(super) const LOOKUP_CONCURRENCY: usize = 8;
 /// Stop the lookup once we have this many peer addresses.
 pub(super) const ENOUGH_PEERS: usize = 100;
 /// Lookup rounds before giving up.

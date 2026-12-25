@@ -108,12 +108,32 @@ pub(super) fn recv_one(
     }
 }
 
+/// Resolve bootstrap entries concurrently.
+///
+/// Every entry resolves on its own thread, so the lookup starts once the
+/// slowest resolver finishes instead of after the sum of all of them: serial
+/// `getaddrinfo` calls used to add every resolver's delay to the time the
+/// first `get_peers` could go out.
 pub(super) fn resolve(bootstrap: &[String], ipv6: bool) -> Vec<SocketAddr> {
+    let handles: Vec<_> = bootstrap
+        .iter()
+        .map(|entry| {
+            let entry = entry.clone();
+            std::thread::spawn(move || {
+                entry
+                    .to_socket_addrs()
+                    .map(|addresses| {
+                        addresses
+                            .filter(|address| address.is_ipv4() || ipv6)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            })
+        })
+        .collect();
     let mut addresses = Vec::new();
-    for entry in bootstrap {
-        if let Ok(resolved) = entry.to_socket_addrs() {
-            addresses.extend(resolved.filter(|address| address.is_ipv4() || ipv6));
-        }
+    for handle in handles {
+        addresses.extend(handle.join().unwrap_or_default());
     }
     addresses.sort();
     addresses.dedup();

@@ -3,6 +3,9 @@
 //! The DHT lets a magnet link find peers without a tracker. This module
 //! implements an iterative `get_peers` lookup, `announce_peer`, and a responder
 //! for incoming KRPC queries (ping, find_node, get_peers, announce_peer).
+//! The lookup pipelines: it keeps a window of concurrent queries in flight,
+//! refills it with the closest unqueried nodes as responses arrive, and
+//! expires queries that stay unanswered so a dead node cannot stall the walk.
 //!
 //! IPv4 uses the classic BEP 5 wire format; IPv6 nodes are exchanged through
 //! the `nodes6` key of BEP 32 when an IPv6 socket is available.
