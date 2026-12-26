@@ -88,12 +88,16 @@ fn downloads_a_tiny_torrent_end_to_end() {
     let peer = thread::spawn(move || {
         for connection in 0..2 {
             let mut socket = accept_plaintext(&peer_listener);
+            let mut wire_buf: Vec<u8> = Vec::new();
             let _ = handshake::read(&mut socket, &info_hash).unwrap();
             handshake::write(&mut socket, &info_hash, &[b'P'; 20], true, false).unwrap();
 
             if connection == 0 {
                 // Metadata exchange.
-                match wire::read_message(&mut socket).unwrap().unwrap() {
+                match wire::read_message_buf(&mut socket, &mut wire_buf)
+                    .unwrap()
+                    .unwrap()
+                {
                     wire::Message::Extended { id: 0, .. } => {}
                     other => panic!("expected extension handshake, got {other:?}"),
                 }
@@ -108,7 +112,9 @@ fn downloads_a_tiny_torrent_end_to_end() {
                 let piece_count = peer_info.len().div_ceil(METADATA_PIECE_SIZE);
                 for _ in 0..piece_count {
                     let wire::Message::Extended { id: 2, payload } =
-                        wire::read_message(&mut socket).unwrap().unwrap()
+                        wire::read_message_buf(&mut socket, &mut wire_buf)
+                            .unwrap()
+                            .unwrap()
                     else {
                         panic!("expected ut_metadata request");
                     };
@@ -131,7 +137,10 @@ fn downloads_a_tiny_torrent_end_to_end() {
             } else {
                 // Piece download.
                 loop {
-                    match wire::read_message(&mut socket).unwrap().unwrap() {
+                    match wire::read_message_buf(&mut socket, &mut wire_buf)
+                        .unwrap()
+                        .unwrap()
+                    {
                         wire::Message::Interested => break,
                         wire::Message::Extended { .. }
                         | wire::Message::Bitfield(_)
@@ -145,7 +154,7 @@ fn downloads_a_tiny_torrent_end_to_end() {
                     .unwrap();
                 wire::write_message(&mut socket, &wire::Message::Unchoke).unwrap();
                 loop {
-                    match wire::read_message(&mut socket) {
+                    match wire::read_message_buf(&mut socket, &mut wire_buf) {
                         Ok(Some(wire::Message::Request {
                             index,
                             begin,
@@ -252,12 +261,16 @@ fn survives_a_peer_dropping_mid_download() {
     let peer = thread::spawn(move || {
         for connection in 0..3 {
             let mut socket = accept_plaintext(&peer_listener);
+            let mut wire_buf: Vec<u8> = Vec::new();
             let _ = handshake::read(&mut socket, &info_hash).unwrap();
             handshake::write(&mut socket, &info_hash, &[b'Q'; 20], true, false).unwrap();
 
             if connection == 0 {
                 // Metadata exchange.
-                match wire::read_message(&mut socket).unwrap().unwrap() {
+                match wire::read_message_buf(&mut socket, &mut wire_buf)
+                    .unwrap()
+                    .unwrap()
+                {
                     wire::Message::Extended { id: 0, .. } => {}
                     other => panic!("expected extension handshake, got {other:?}"),
                 }
@@ -271,7 +284,9 @@ fn survives_a_peer_dropping_mid_download() {
                 let piece_count = peer_info.len().div_ceil(METADATA_PIECE_SIZE);
                 for _ in 0..piece_count {
                     let wire::Message::Extended { id: 2, payload } =
-                        wire::read_message(&mut socket).unwrap().unwrap()
+                        wire::read_message_buf(&mut socket, &mut wire_buf)
+                            .unwrap()
+                            .unwrap()
                     else {
                         panic!("expected ut_metadata request");
                     };
@@ -296,7 +311,10 @@ fn survives_a_peer_dropping_mid_download() {
 
             // Piece connection.
             loop {
-                match wire::read_message(&mut socket).unwrap().unwrap() {
+                match wire::read_message_buf(&mut socket, &mut wire_buf)
+                    .unwrap()
+                    .unwrap()
+                {
                     wire::Message::Interested => break,
                     wire::Message::Extended { .. }
                     | wire::Message::Bitfield(_)
@@ -311,7 +329,7 @@ fn survives_a_peer_dropping_mid_download() {
 
             let flaky = connection == 1;
             loop {
-                match wire::read_message(&mut socket) {
+                match wire::read_message_buf(&mut socket, &mut wire_buf) {
                     Ok(Some(wire::Message::Request {
                         index,
                         begin,

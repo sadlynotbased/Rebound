@@ -6,7 +6,12 @@ use super::*;
 /// handshake was read, so the peer can start sending extended messages.
 fn spawn_idle_session(
     info_hash: [u8; 20],
-) -> (std::net::TcpStream, thread::JoinHandle<()>, PathBuf) {
+) -> (
+    std::net::TcpStream,
+    thread::JoinHandle<()>,
+    PathBuf,
+    Vec<u8>,
+) {
     let (shared, directory) = idle_shared_for(info_hash);
     let pool = Arc::new(PeerPool::new(&[], Duration::from_millis(10)));
     let choke = Arc::new(ChokeManager::new());
@@ -41,16 +46,19 @@ fn spawn_idle_session(
     socket
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
+    let mut wire_buf: Vec<u8> = Vec::new();
     handshake::write(&mut socket, &[1; 20], &[3; 20], true, false).unwrap();
     handshake::read(&mut socket, &[1; 20]).unwrap();
     loop {
         if let wire::Message::Extended { id: 0, .. } =
-            wire::read_message(&mut socket).unwrap().unwrap()
+            wire::read_message_buf(&mut socket, &mut wire_buf)
+                .unwrap()
+                .unwrap()
         {
             break;
         }
     }
-    (socket, server, directory)
+    (socket, server, directory, wire_buf)
 }
 
 /// A peer's handshake advertising `lt_tex` under `id`.
@@ -68,7 +76,7 @@ fn tex_handshake(id: u8, tracker_hash: Option<[u8; 20]>) -> Vec<u8> {
 #[test]
 fn tracker_exchange_is_stored_deduplicated_and_bounded() {
     let info_hash = [0x28; 20];
-    let (mut socket, server, directory) = spawn_idle_session(info_hash);
+    let (mut socket, server, directory, _wire_buf) = spawn_idle_session(info_hash);
     wire::write_message(
         &mut socket,
         &wire::Message::Extended {
@@ -138,7 +146,7 @@ fn tracker_exchange_sends_the_full_list_once() {
             book.add(info_hash, url);
         }
     }
-    let (mut socket, server, directory) = spawn_idle_session(info_hash);
+    let (mut socket, server, directory, mut wire_buf) = spawn_idle_session(info_hash);
     // The peer supports lt_tex and holds a different tracker list.
     wire::write_message(
         &mut socket,
@@ -152,7 +160,9 @@ fn tracker_exchange_sends_the_full_list_once() {
     let mut received = None;
     while received.is_none() {
         if let wire::Message::Extended { id: 4, payload } =
-            wire::read_message(&mut socket).unwrap().unwrap()
+            wire::read_message_buf(&mut socket, &mut wire_buf)
+                .unwrap()
+                .unwrap()
         {
             received = Some(extension::decode_tracker_exchange(&payload).unwrap());
         }

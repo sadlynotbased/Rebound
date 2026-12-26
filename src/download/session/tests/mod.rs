@@ -88,7 +88,10 @@ fn encoded_request_bursts_decode_like_individual_messages() {
     assert_eq!(batch.len(), 2 * TRIPLET_MESSAGE_SIZE);
 
     let mut reader: &[u8] = &batch;
-    let first = wire::read_message(&mut reader).unwrap().unwrap();
+    let mut wire_buf: Vec<u8> = Vec::new();
+    let first = wire::read_message_buf(&mut reader, &mut wire_buf)
+        .unwrap()
+        .unwrap();
     assert_eq!(
         first,
         wire::Message::Request {
@@ -97,7 +100,9 @@ fn encoded_request_bursts_decode_like_individual_messages() {
             length: wire::BLOCK_SIZE,
         }
     );
-    let second = wire::read_message(&mut reader).unwrap().unwrap();
+    let second = wire::read_message_buf(&mut reader, &mut wire_buf)
+        .unwrap()
+        .unwrap();
     assert_eq!(
         second,
         wire::Message::Request {
@@ -107,7 +112,9 @@ fn encoded_request_bursts_decode_like_individual_messages() {
         }
     );
     // Nothing extra followed the burst.
-    assert!(wire::read_message(&mut reader).unwrap().is_none());
+    assert!(wire::read_message_buf(&mut reader, &mut wire_buf)
+        .unwrap()
+        .is_none());
 }
 
 /// `request_block`'s stack encoding matches a plainly written request.

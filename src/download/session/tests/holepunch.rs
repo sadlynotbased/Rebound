@@ -48,6 +48,7 @@ fn rendezvous_reaches_an_idle_target_promptly() {
     socket
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
+    let mut wire_buf: Vec<u8> = Vec::new();
     handshake::write(&mut socket, &[1; 20], &[3; 20], true, false).unwrap();
     handshake::read(&mut socket, &[1; 20]).unwrap();
 
@@ -55,7 +56,9 @@ fn rendezvous_reaches_an_idle_target_promptly() {
     // ut_holepunch id so the session knows how to reach us.
     loop {
         if let wire::Message::Extended { id: 0, .. } =
-            wire::read_message(&mut socket).unwrap().unwrap()
+            wire::read_message_buf(&mut socket, &mut wire_buf)
+                .unwrap()
+                .unwrap()
         {
             break;
         }
@@ -89,7 +92,9 @@ fn rendezvous_reaches_an_idle_target_promptly() {
     let mut delivered = None;
     while delivered.is_none() {
         if let wire::Message::Extended { id: 7, payload } =
-            wire::read_message(&mut socket).unwrap().unwrap()
+            wire::read_message_buf(&mut socket, &mut wire_buf)
+                .unwrap()
+                .unwrap()
         {
             if extension::decode_holepunch(&payload).ok()
                 == Some(extension::HolepunchMessage::Connect { address: initiator })

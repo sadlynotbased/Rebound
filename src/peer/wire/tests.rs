@@ -95,8 +95,9 @@ fn rejects_malformed_hash_exchange_messages() {
 #[test]
 fn eof_is_reported_as_none() {
     assert_eq!(read_message(&mut [].as_slice()).unwrap(), None);
-    // Truncated length prefix also ends the stream.
-    assert_eq!(read_message(&mut [0u8, 0].as_slice()).unwrap(), None);
+    // A truncated length prefix means the peer closed mid-message.
+    let error = read_message(&mut [0u8, 0].as_slice()).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
 }
 
 #[test]

@@ -60,12 +60,16 @@ fn end_to_end_v2_metadata_exchange_resume_and_download() {
     let server = thread::spawn(move || {
         // First connection: metadata exchange over the v2 handshake.
         let mut socket = accept_plaintext(&listener);
+        let mut wire_buf: Vec<u8> = Vec::new();
         socket
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
         handshake::read_v2(&mut socket, &full).unwrap();
         handshake::write_v2(&mut socket, &full, &[b'S'; 20], true, false).unwrap();
-        match wire::read_message(&mut socket).unwrap().unwrap() {
+        match wire::read_message_buf(&mut socket, &mut wire_buf)
+            .unwrap()
+            .unwrap()
+        {
             wire::Message::Extended { id: 0, .. } => {}
             other => panic!("expected extension handshake, got {other:?}"),
         }
@@ -74,7 +78,9 @@ fn end_to_end_v2_metadata_exchange_resume_and_download() {
             ("metadata_size", Value::int(server_info.len() as i64)),
         ]));
         wire::write_message(&mut socket, &wire::Message::Extended { id: 0, payload }).unwrap();
-        let message = wire::read_message(&mut socket).unwrap().unwrap();
+        let message = wire::read_message_buf(&mut socket, &mut wire_buf)
+            .unwrap()
+            .unwrap();
         let wire::Message::Extended { id: 2, payload } = message else {
             panic!("expected ut_metadata request, got {message:?}");
         };
@@ -95,13 +101,14 @@ fn end_to_end_v2_metadata_exchange_resume_and_download() {
 
         // Second connection: serve piece 1 (piece 0 was resumed from disk).
         let mut socket = accept_plaintext(&listener);
+        let mut wire_buf: Vec<u8> = Vec::new();
         socket
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
         handshake::read_v2(&mut socket, &full).unwrap();
         handshake::write_v2(&mut socket, &full, &[b'S'; 20], true, false).unwrap();
         loop {
-            match wire::read_message(&mut socket).unwrap() {
+            match wire::read_message_buf(&mut socket, &mut wire_buf).unwrap() {
                 Some(wire::Message::Interested) => break,
                 Some(_) => {}
                 None => return,
@@ -117,7 +124,7 @@ fn end_to_end_v2_metadata_exchange_resume_and_download() {
         .unwrap();
         wire::write_message(&mut socket, &wire::Message::Unchoke).unwrap();
         loop {
-            match wire::read_message(&mut socket) {
+            match wire::read_message_buf(&mut socket, &mut wire_buf) {
                 Ok(Some(wire::Message::Request {
                     index,
                     begin,

@@ -187,6 +187,7 @@ fn run_hashpiece_peer(corrupt: bool) -> (Arc<Shared>, PathBuf, Option<u32>, io::
     socket
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
+    let mut wire_buf: Vec<u8> = Vec::new();
 
     let mut bitfield = Bitfield::new(2);
     bitfield.set(0);
@@ -211,7 +212,7 @@ fn run_hashpiece_peer(corrupt: bool) -> (Arc<Shared>, PathBuf, Option<u32>, io::
 
     let mut corrupted = None;
     loop {
-        match wire::read_message(&mut socket) {
+        match wire::read_message_buf(&mut socket, &mut wire_buf) {
             Ok(Some(wire::Message::Request { index, begin, .. })) => {
                 let mut hashes = merkle_path(&leaves, index as usize);
                 if corrupt && corrupted.is_none() {
@@ -365,9 +366,10 @@ fn query_hashes(shared: &Arc<Shared>, header: wire::HashRequestHeader) -> wire::
     socket
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
+    let mut wire_buf: Vec<u8> = Vec::new();
     wire::write_message(&mut socket, &wire::Message::HashRequest(header)).unwrap();
     let answer = loop {
-        let Some(message) = wire::read_message(&mut socket).unwrap() else {
+        let Some(message) = wire::read_message_buf(&mut socket, &mut wire_buf).unwrap() else {
             panic!("session closed before answering a hash request");
         };
         if matches!(

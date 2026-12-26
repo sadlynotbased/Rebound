@@ -43,10 +43,14 @@ fn fetches_metadata_from_a_peer() {
     let server_info = info.clone();
     let server = thread::spawn(move || {
         let mut socket = accept_plaintext(&listener);
+        let mut wire_buf: Vec<u8> = Vec::new();
         let _ = handshake::read(&mut socket, &info_hash).unwrap();
         handshake::write(&mut socket, &info_hash, &[b'F'; 20], true, false).unwrap();
 
-        match wire::read_message(&mut socket).unwrap().unwrap() {
+        match wire::read_message_buf(&mut socket, &mut wire_buf)
+            .unwrap()
+            .unwrap()
+        {
             wire::Message::Extended { id: 0, .. } => {}
             other => panic!("expected extension handshake, got {other:?}"),
         }
@@ -60,7 +64,9 @@ fn fetches_metadata_from_a_peer() {
 
         let piece_count = server_info.len().div_ceil(METADATA_PIECE_SIZE);
         for _ in 0..piece_count {
-            let message = wire::read_message(&mut socket).unwrap().unwrap();
+            let message = wire::read_message_buf(&mut socket, &mut wire_buf)
+                .unwrap()
+                .unwrap();
             let wire::Message::Extended { id: 2, payload } = message else {
                 panic!("expected ut_metadata request, got {message:?}");
             };
@@ -106,18 +112,21 @@ fn fetches_v2_metadata_over_a_v2_handshake() {
     let server_info = info.clone();
     let server = thread::spawn(move || {
         let mut socket = accept_plaintext(&listener);
+        let mut wire_buf: Vec<u8> = Vec::new();
         let received = handshake::read_v2(&mut socket, &full).unwrap();
         assert!(received.supports_v2());
         handshake::write_v2(&mut socket, &full, &[b'F'; 20], true, false).unwrap();
 
-        let _ = wire::read_message(&mut socket).unwrap();
+        let _ = wire::read_message_buf(&mut socket, &mut wire_buf).unwrap();
         let payload = bencode::encode_to_vec(&Value::dict([
             ("m", Value::dict([("ut_metadata", Value::int(2))])),
             ("metadata_size", Value::int(server_info.len() as i64)),
         ]));
         wire::write_message(&mut socket, &wire::Message::Extended { id: 0, payload }).unwrap();
 
-        let message = wire::read_message(&mut socket).unwrap().unwrap();
+        let message = wire::read_message_buf(&mut socket, &mut wire_buf)
+            .unwrap()
+            .unwrap();
         let wire::Message::Extended { payload, .. } = message else {
             panic!("expected ut_metadata request, got {message:?}");
         };
@@ -150,15 +159,16 @@ fn rejects_metadata_with_wrong_hash() {
     let address = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
         let mut socket = accept_plaintext(&listener);
+        let mut wire_buf: Vec<u8> = Vec::new();
         let _ = handshake::read(&mut socket, &info_hash).unwrap();
         handshake::write(&mut socket, &info_hash, &[b'F'; 20], true, false).unwrap();
-        let _ = wire::read_message(&mut socket).unwrap();
+        let _ = wire::read_message_buf(&mut socket, &mut wire_buf).unwrap();
         let payload = bencode::encode_to_vec(&Value::dict([
             ("m", Value::dict([("ut_metadata", Value::int(2))])),
             ("metadata_size", Value::int(5)),
         ]));
         wire::write_message(&mut socket, &wire::Message::Extended { id: 0, payload }).unwrap();
-        let _ = wire::read_message(&mut socket).unwrap();
+        let _ = wire::read_message_buf(&mut socket, &mut wire_buf).unwrap();
         let mut payload = bencode::encode_to_vec(&Value::dict([
             ("msg_type", Value::int(1)),
             ("piece", Value::int(0)),
@@ -212,9 +222,12 @@ fn pipelines_every_request_before_the_first_answer() {
     let server_info = info.clone();
     let server = thread::spawn(move || {
         let mut socket = accept_plaintext(&listener);
+        let mut wire_buf: Vec<u8> = Vec::new();
         let _ = handshake::read(&mut socket, &info_hash).unwrap();
         handshake::write(&mut socket, &info_hash, &[b'F'; 20], true, false).unwrap();
-        let _ = wire::read_message(&mut socket).unwrap().unwrap();
+        let _ = wire::read_message_buf(&mut socket, &mut wire_buf)
+            .unwrap()
+            .unwrap();
         let payload = bencode::encode_to_vec(&Value::dict([
             ("m", Value::dict([("ut_metadata", Value::int(2))])),
             ("metadata_size", Value::int(server_info.len() as i64)),
@@ -225,7 +238,9 @@ fn pipelines_every_request_before_the_first_answer() {
         // the client has pipelined the whole stream, not one piece at a time.
         let mut asked = Vec::new();
         while asked.len() < piece_count {
-            let message = wire::read_message(&mut socket).unwrap().unwrap();
+            let message = wire::read_message_buf(&mut socket, &mut wire_buf)
+                .unwrap()
+                .unwrap();
             let wire::Message::Extended { id: 2, payload } = message else {
                 panic!("expected ut_metadata request, got {message:?}");
             };
@@ -264,9 +279,12 @@ fn a_rejected_piece_is_requested_again() {
     let server_info = info.clone();
     let server = thread::spawn(move || {
         let mut socket = accept_plaintext(&listener);
+        let mut wire_buf: Vec<u8> = Vec::new();
         let _ = handshake::read(&mut socket, &info_hash).unwrap();
         handshake::write(&mut socket, &info_hash, &[b'F'; 20], true, false).unwrap();
-        let _ = wire::read_message(&mut socket).unwrap().unwrap();
+        let _ = wire::read_message_buf(&mut socket, &mut wire_buf)
+            .unwrap()
+            .unwrap();
         let payload = bencode::encode_to_vec(&Value::dict([
             ("m", Value::dict([("ut_metadata", Value::int(2))])),
             ("metadata_size", Value::int(server_info.len() as i64)),
@@ -284,7 +302,9 @@ fn a_rejected_piece_is_requested_again() {
         };
         let mut rejected = false;
         loop {
-            let message = wire::read_message(&mut socket).unwrap().unwrap();
+            let message = wire::read_message_buf(&mut socket, &mut wire_buf)
+                .unwrap()
+                .unwrap();
             let wire::Message::Extended { id: 2, payload } = message else {
                 panic!("expected ut_metadata request, got {message:?}");
             };
@@ -324,9 +344,12 @@ fn a_peer_that_always_rejects_fails_the_exchange() {
     let address = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
         let mut socket = accept_plaintext(&listener);
+        let mut wire_buf: Vec<u8> = Vec::new();
         let _ = handshake::read(&mut socket, &info_hash).unwrap();
         handshake::write(&mut socket, &info_hash, &[b'F'; 20], true, false).unwrap();
-        let _ = wire::read_message(&mut socket).unwrap().unwrap();
+        let _ = wire::read_message_buf(&mut socket, &mut wire_buf)
+            .unwrap()
+            .unwrap();
         let payload = bencode::encode_to_vec(&Value::dict([
             ("m", Value::dict([("ut_metadata", Value::int(2))])),
             ("metadata_size", Value::int(info.len() as i64)),
@@ -345,7 +368,7 @@ fn a_peer_that_always_rejects_fails_the_exchange() {
             ])),
         };
         for _ in 0..4 {
-            if wire::read_message(&mut socket).is_err() {
+            if wire::read_message_buf(&mut socket, &mut wire_buf).is_err() {
                 break;
             }
             let _ = wire::write_message(&mut socket, &reject);

@@ -111,8 +111,12 @@ fn a_stalled_job_is_cancelled_and_requeued() {
     assert!(shared.queue.lock().unwrap().contains(&3));
     assert!(skip.contains_key(&3));
     // The peer was told we no longer expect its blocks (BEP 3).
+    let mut wire_buf: Vec<u8> = Vec::new();
     for block in 0..2u32 {
-        match wire::read_message(&mut peer).unwrap().unwrap() {
+        match wire::read_message_buf(&mut peer, &mut wire_buf)
+            .unwrap()
+            .unwrap()
+        {
             wire::Message::Cancel {
                 index,
                 begin,
@@ -200,8 +204,12 @@ fn a_job_for_a_piece_completed_elsewhere_is_dropped_without_waiting() {
     assert!(shared.queue.lock().unwrap().is_empty());
     assert!(skip.is_empty());
     // The outstanding requests were cancelled (BEP 3).
+    let mut wire_buf: Vec<u8> = Vec::new();
     for block in 0..2u32 {
-        match wire::read_message(&mut peer).unwrap().unwrap() {
+        match wire::read_message_buf(&mut peer, &mut wire_buf)
+            .unwrap()
+            .unwrap()
+        {
             wire::Message::Cancel { index, begin, .. } => {
                 assert_eq!(index, 4);
                 assert_eq!(begin, block * wire::BLOCK_SIZE);
@@ -370,9 +378,12 @@ fn a_duplicate_job_for_a_completed_piece_is_cancelled() {
 
     // The session claims piece 0 and requests all three of its blocks.
     let mut requested = Vec::new();
+    let mut wire_buf: Vec<u8> = Vec::new();
     while requested.len() < 3 {
         if let wire::Message::Request { begin, .. } =
-            wire::read_message(&mut socket).unwrap().unwrap()
+            wire::read_message_buf(&mut socket, &mut wire_buf)
+                .unwrap()
+                .unwrap()
         {
             requested.push(begin);
         }
@@ -397,7 +408,9 @@ fn a_duplicate_job_for_a_completed_piece_is_cancelled() {
     let mut cancelled = Vec::new();
     while cancelled.len() < 3 {
         if let wire::Message::Cancel { begin, .. } =
-            wire::read_message(&mut socket).unwrap().unwrap()
+            wire::read_message_buf(&mut socket, &mut wire_buf)
+                .unwrap()
+                .unwrap()
         {
             cancelled.push(begin);
         }

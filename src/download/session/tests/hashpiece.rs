@@ -165,6 +165,7 @@ fn request(fixture: &Fixture, requests: &[(u32, u32, u32)]) -> Vec<Answer> {
     socket
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
+    let mut wire_buf: Vec<u8> = Vec::new();
 
     // The peer uses extended id 7 for the hashpiece messages it receives.
     let handshake = Value::dict([("m", Value::dict([(extension::TR_HASHPIECE, Value::int(7))]))]);
@@ -178,7 +179,7 @@ fn request(fixture: &Fixture, requests: &[(u32, u32, u32)]) -> Vec<Answer> {
     .unwrap();
     wire::write_message(&mut socket, &wire::Message::Interested).unwrap();
     loop {
-        match wire::read_message(&mut socket).unwrap() {
+        match wire::read_message_buf(&mut socket, &mut wire_buf).unwrap() {
             Some(wire::Message::Unchoke) => break,
             Some(_) => {}
             None => panic!("session closed before unchoking"),
@@ -199,7 +200,7 @@ fn request(fixture: &Fixture, requests: &[(u32, u32, u32)]) -> Vec<Answer> {
 
     let mut answers = Vec::new();
     while answers.len() < requests.len() {
-        match wire::read_message(&mut socket).unwrap() {
+        match wire::read_message_buf(&mut socket, &mut wire_buf).unwrap() {
             Some(wire::Message::Extended { id: 7, payload }) => {
                 answers.push(Answer::Hash(extension::decode_hashpiece(&payload).unwrap()));
             }

@@ -124,6 +124,7 @@ fn a_storage_write_failure_puts_the_piece_back_in_the_queue() {
     socket
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
+    let mut wire_buf: Vec<u8> = Vec::new();
     handshake::write(&mut socket, &[1; 20], &[3; 20], true, false).unwrap();
     handshake::read(&mut socket, &[1; 20]).unwrap();
     let mut bitfield = Bitfield::new(5);
@@ -135,7 +136,7 @@ fn a_storage_write_failure_puts_the_piece_back_in_the_queue() {
     .unwrap();
     wire::write_message(&mut socket, &wire::Message::Unchoke).unwrap();
     loop {
-        match wire::read_message(&mut socket).unwrap() {
+        match wire::read_message_buf(&mut socket, &mut wire_buf).unwrap() {
             Some(wire::Message::Request {
                 index,
                 begin,

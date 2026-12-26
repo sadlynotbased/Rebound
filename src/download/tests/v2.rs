@@ -414,8 +414,9 @@ fn fake_peer(
 ) -> Vec<u32> {
     let mut requested = Vec::new();
     let mut writable = true;
+    let mut wire_buf: Vec<u8> = Vec::new();
     loop {
-        match wire::read_message(&mut socket).unwrap() {
+        match wire::read_message_buf(&mut socket, &mut wire_buf).unwrap() {
             Some(wire::Message::Interested) => break,
             Some(_) => {}
             None => return requested,
@@ -437,7 +438,7 @@ fn fake_peer(
     wire::write_message(&mut socket, &wire::Message::Unchoke).unwrap();
 
     loop {
-        match wire::read_message(&mut socket) {
+        match wire::read_message_buf(&mut socket, &mut wire_buf) {
             Ok(Some(wire::Message::Request {
                 index,
                 begin,
@@ -640,8 +641,12 @@ fn v2_seeding_serves_pieces_from_the_have_bitfield() {
     .unwrap();
 
     let mut served = None;
+    let mut wire_buf: Vec<u8> = Vec::new();
     while served.is_none() {
-        match wire::read_message(&mut socket).unwrap().unwrap() {
+        match wire::read_message_buf(&mut socket, &mut wire_buf)
+            .unwrap()
+            .unwrap()
+        {
             wire::Message::Piece { index, begin, data } => {
                 assert_eq!((index, begin), (1, 0));
                 served = Some(data);
@@ -697,8 +702,9 @@ fn pending_hash_item(piece: u32) -> HashPending {
 /// Hash request headers written to `bytes`, in order.
 fn hash_requests(bytes: &[u8]) -> Vec<wire::HashRequestHeader> {
     let mut cursor = std::io::Cursor::new(bytes);
+    let mut wire_buf: Vec<u8> = Vec::new();
     let mut headers = Vec::new();
-    while let Some(message) = wire::read_message(&mut cursor).unwrap() {
+    while let Some(message) = wire::read_message_buf(&mut cursor, &mut wire_buf).unwrap() {
         if let wire::Message::HashRequest(header) = message {
             headers.push(header);
         }
@@ -952,8 +958,9 @@ fn reordering_peer(
     on_hash: impl Fn(&wire::HashRequestHeader) -> wire::Message,
 ) {
     let mut stream = PeerStream::Plain(socket);
+    let mut wire_buf: Vec<u8> = Vec::new();
     loop {
-        match wire::read_message(&mut stream).unwrap() {
+        match wire::read_message_buf(&mut stream, &mut wire_buf).unwrap() {
             Some(wire::Message::Interested) => break,
             Some(_) => {}
             None => return,
@@ -980,7 +987,7 @@ fn reordering_peer(
         }
     };
     loop {
-        match read_message_prompt(&mut stream, Duration::from_millis(200)) {
+        match read_message_prompt(&mut stream, Duration::from_millis(200), &mut wire_buf) {
             Ok(PromptRead::Message(wire::Message::Request {
                 index,
                 begin,

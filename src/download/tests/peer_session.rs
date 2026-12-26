@@ -97,6 +97,7 @@ fn uploads_pieces_to_interested_peers() {
     socket
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
+    let mut wire_buf: Vec<u8> = Vec::new();
     handshake::write(&mut socket, &[1; 20], &[3; 20], true, false).unwrap();
     handshake::read(&mut socket, &[1; 20]).unwrap();
     wire::write_message(&mut socket, &wire::Message::Interested).unwrap();
@@ -112,7 +113,10 @@ fn uploads_pieces_to_interested_peers() {
 
     let mut received = None;
     while received.is_none() {
-        match wire::read_message(&mut socket).unwrap().unwrap() {
+        match wire::read_message_buf(&mut socket, &mut wire_buf)
+            .unwrap()
+            .unwrap()
+        {
             wire::Message::Piece { index, begin, data } => {
                 assert_eq!((index, begin), (0, 0));
                 received = Some(data);

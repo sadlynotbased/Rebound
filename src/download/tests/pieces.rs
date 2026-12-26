@@ -142,7 +142,8 @@ fn boundary_pieces_are_not_served() {
     socket
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
-    match wire::read_message(&mut socket).unwrap() {
+    let mut wire_buf: Vec<u8> = Vec::new();
+    match wire::read_message_buf(&mut socket, &mut wire_buf).unwrap() {
         Some(wire::Message::Piece { index, data, .. }) => {
             assert_eq!(index, 0);
             assert_eq!(data, vec![0xab; 16]);
@@ -150,7 +151,9 @@ fn boundary_pieces_are_not_served() {
         other => panic!("expected the stored piece, got {other:?}"),
     }
     // The refused request writes nothing; the session then closes.
-    assert!(wire::read_message(&mut socket).unwrap().is_none());
+    assert!(wire::read_message_buf(&mut socket, &mut wire_buf)
+        .unwrap()
+        .is_none());
     server.join().unwrap();
     std::fs::remove_dir_all(directory).unwrap();
 }
