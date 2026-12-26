@@ -1,7 +1,7 @@
 use super::*;
 
-/// Blocks per peer kept in flight. At 16 KiB per block this is ~2 MiB.
-pub(super) const PEER_WINDOW: u32 = 128;
+/// Blocks per peer kept in flight. At 16 KiB per block this is ~4 MiB.
+pub(super) const PEER_WINDOW: u32 = 256;
 
 /// How long a job may go without a block before it is reclaimed.
 ///
@@ -11,7 +11,7 @@ pub(super) const PEER_WINDOW: u32 = 128;
 /// `cancel`, BEP 3), the piece returns to the queue and the peer skips it for
 /// a while so it does not immediately re-claim it. The bound is far below the
 /// historic 30 s: one stalled connection holds up to [`PEER_WINDOW`] blocks
-/// (2 MiB) hostage, and on a real link an unchoked peer answers a request
+/// (4 MiB) hostage, and on a real link an unchoked peer answers a request
 /// within a round trip.
 pub(super) const STALE_JOB: Duration = Duration::from_secs(10);
 
@@ -25,6 +25,15 @@ const STALE_SKIP: Duration = Duration::from_secs(60);
 /// for the peer's next message; once a frame starts arriving it always gets
 /// the full timeout, so the stream never desynchronises.
 const IDLE_POLL: Duration = Duration::from_millis(200);
+
+/// Read timeout while transfer is active.
+///
+/// Bounds how long we wait for the next message so stale-job reclaim and
+/// holepunch draining still run, but avoids toggling the socket timeout on
+/// every message (the old 200ms prompt did two syscalls per message on the hot
+/// path). It must stay well below [`STALE_JOB`] so a stalled peer is reclaimed
+/// in time.
+const ACTIVE_POLL: Duration = Duration::from_secs(5);
 
 /// One piece being downloaded from a peer.
 pub(super) struct PieceJob {
@@ -102,21 +111,6 @@ pub(super) fn encode_request<W: Write>(
             length,
         },
     )
-}
-
-pub(super) fn request_block(
-    stream: &mut PeerStream,
-    index: u32,
-    block: u32,
-    length: u32,
-) -> io::Result<()> {
-    // Encoded on the stack and written once, so the length prefix and body
-    // leave in a single syscall.
-    let mut encoded = [0u8; TRIPLET_MESSAGE_SIZE];
-    let mut sink: &mut [u8] = &mut encoded;
-    encode_request(&mut sink, index, block, length)?;
-    let filled = TRIPLET_MESSAGE_SIZE - sink.len();
-    stream.write_all(&encoded[..filled])
 }
 
 /// Cancel every block of `job` the peer has not sent yet (BEP 3).
@@ -200,6 +194,21 @@ mod hashpiece;
 use hashpiece::*;
 mod trackers;
 use trackers::*;
+
+/// Whether `leftover` already holds a complete length-prefixed message.
+///
+/// Used to drain coalesced messages without an extra socket read or timeout
+/// toggle.
+fn has_complete_message(leftover: &[u8]) -> bool {
+    if leftover.len() < 4 {
+        return false;
+    }
+    let length = u32::from_be_bytes([leftover[0], leftover[1], leftover[2], leftover[3]]);
+    if length > wire::MAX_MESSAGE_SIZE {
+        return true;
+    }
+    leftover.len() >= 4 + length as usize
+}
 
 /// Download pieces from one peer, keeping many pieces in flight at once.
 ///
@@ -323,6 +332,12 @@ pub(super) fn run_peer(
     // reallocate (see the fill loop below).
     let mut request_batch: Vec<u8> =
         Vec::with_capacity(PEER_WINDOW as usize * TRIPLET_MESSAGE_SIZE);
+    // Carries bytes read past a message boundary so the next read does not
+    // issue another syscall for data already in userspace.
+    let mut leftover: Vec<u8> = Vec::with_capacity(512 * 1024);
+    // Whether the socket read timeout is currently set to ACTIVE_POLL.
+    let mut active_timeout = false;
+    let mut last_stale_check = Instant::now();
 
     let result = (|| -> io::Result<()> {
         loop {
@@ -408,16 +423,23 @@ pub(super) fn run_peer(
 
             // Reclaim pieces this peer stopped delivering, so the tail does
             // not crawl at a stalled peer's pace while its blocks are never
-            // re-requested elsewhere.
-            drop_stale_jobs(
-                stream,
-                shared,
-                remote,
-                &mut jobs,
-                &mut in_flight,
-                &mut stale,
-                STALE_JOB,
-            )?;
+            // re-requested elsewhere. Skip when a coalesced message is already
+            // waiting; the active read timeout and the periodic check still run
+            // often enough for the STALE_JOB bound.
+            if !has_complete_message(&leftover)
+                || last_stale_check.elapsed() >= Duration::from_secs(1)
+            {
+                drop_stale_jobs(
+                    stream,
+                    shared,
+                    remote,
+                    &mut jobs,
+                    &mut in_flight,
+                    &mut stale,
+                    STALE_JOB,
+                )?;
+                last_stale_check = Instant::now();
+            }
 
             if !peer_choking || !allowed_fast.is_empty() {
                 // While choked we may still request the peer's allowed-fast
@@ -487,17 +509,58 @@ pub(super) fn run_peer(
             // can show per-peer rates (a no-op without REB_DEBUG).
             note_activity(connection, in_flight, jobs.len(), conn_bytes);
 
-            // Read with a short idle timeout so claims and choke state are
-            // re-evaluated promptly (and holepunch queues are drained), while
-            // a frame that started arriving still gets the full timeout.
+            // Read the next message. When idle, use a short prompt timeout so
+            // claims, holepunch queues and bookkeeping are re-evaluated
+            // promptly. When transfer is active, keep a longer timeout in place
+            // to avoid toggling the socket timeout on every message (two
+            // syscalls each on the hot path) while still waking often enough
+            // to reclaim stalled jobs.
             let incoming = if can_interrupt_reads(stream) {
-                match read_message_prompt(stream, IDLE_POLL)? {
-                    PromptRead::Idle => continue,
-                    PromptRead::Closed => None,
-                    PromptRead::Message(message) => Some(message),
+                let active = in_flight > 0 || !jobs.is_empty();
+                if active {
+                    if has_complete_message(&leftover) {
+                        // A coalesced message is already buffered; no socket
+                        // read or timeout change needed.
+                        wire::read_message_buf(stream, &mut leftover)?
+                    } else if !leftover.is_empty() {
+                        // A partial frame is buffered: finish it with the
+                        // normal timeout so we never desynchronise.
+                        set_read_timeout(stream, Some(PEER_READ_TIMEOUT))?;
+                        active_timeout = false;
+                        wire::read_message_buf(stream, &mut leftover)?
+                    } else {
+                        if !active_timeout {
+                            set_read_timeout(stream, Some(ACTIVE_POLL))?;
+                            active_timeout = true;
+                        }
+                        match wire::read_message_buf(stream, &mut leftover) {
+                            Ok(message) => message,
+                            Err(error) if is_timeout(&error) => {
+                                if leftover.is_empty() {
+                                    // No bytes arrived: wake the loop so
+                                    // stale-job reclaim and holepunch draining
+                                    // still run.
+                                    continue;
+                                }
+                                // Bytes from a mid-frame read were buffered;
+                                // finish the frame with the full timeout.
+                                set_read_timeout(stream, Some(PEER_READ_TIMEOUT))?;
+                                active_timeout = false;
+                                wire::read_message_buf(stream, &mut leftover)?
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                } else {
+                    active_timeout = false;
+                    match read_message_prompt(stream, IDLE_POLL, &mut leftover)? {
+                        PromptRead::Idle => continue,
+                        PromptRead::Closed => None,
+                        PromptRead::Message(message) => Some(message),
+                    }
                 }
             } else {
-                wire::read_message(stream)?
+                wire::read_message_buf(stream, &mut leftover)?
             };
             // A BEP 30 peer sends pieces as `Tr_hashpiece` extension
             // messages. Route them through the ordinary piece handling and
@@ -580,12 +643,9 @@ pub(super) fn run_peer(
                     choke.record_download(connection, data.len() as u64);
                     conn_bytes += data.len() as u64;
                     in_flight = in_flight.saturating_sub(1);
-                    if job.requested < job.block_count {
-                        let next = job.requested;
-                        request_block(stream, index, next, job.block_length(next))?;
-                        job.requested += 1;
-                        in_flight += 1;
-                    }
+                    // The next block for this job is requested by the top-of-loop
+                    // fill, which batches writes. Requesting inline here would
+                    // add one write syscall per received block.
                     if job.received_count == job.block_count {
                         let job = jobs.remove(position);
                         // BEP 30: a hashpiece's Merkle path must prove the
