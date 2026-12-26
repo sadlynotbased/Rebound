@@ -217,6 +217,36 @@ impl Drop for WriteSlot {
     }
 }
 
+/// Memo of the leaf hashes `verify_piece` computed for the piece it most
+/// recently verified, keyed by the `Shared` instance: `complete_piece`
+/// would otherwise hash the same bytes again for the Merkle-leaf records.
+///
+/// A single slot, because a connection verifies and completes its pieces
+/// back to back; a concurrent verify from another connection simply
+/// overwrites it, and `complete_piece` falls back to computing the hashes
+/// itself, which is always correct.
+type VerifiedHashMemo = Option<(usize, u32, Option<[u8; 20]>, Option<[u8; 32]>)>;
+
+fn verified_hash_memo() -> &'static Mutex<VerifiedHashMemo> {
+    static MEMO: OnceLock<Mutex<VerifiedHashMemo>> = OnceLock::new();
+    MEMO.get_or_init(|| Mutex::new(None))
+}
+
+fn memo_matches(
+    memo: &VerifiedHashMemo,
+    shared: &Shared,
+    piece: u32,
+) -> (Option<[u8; 20]>, Option<[u8; 32]>) {
+    match memo {
+        Some((address, memo_piece, sha_leaf, v2_leaf))
+            if *address == shared as *const Shared as usize && *memo_piece == piece =>
+        {
+            (*sha_leaf, *v2_leaf)
+        }
+        _ => (None, None),
+    }
+}
+
 impl Shared {
     pub(super) fn piece_len(&self, index: u32) -> u64 {
         let start = index as u64 * self.piece_length;
@@ -238,33 +268,47 @@ impl Shared {
     /// supervisor can tell a corrupt loop — blocks keep arriving, pieces
     /// never complete — from an ordinary slow download.
     pub(super) fn verify_piece(&self, index: u32, data: &[u8]) -> bool {
-        let valid = self.piece_matches_hash(index, data);
+        let (valid, sha_leaf, v2_leaf) = self.piece_matches_hash(index, data);
         if !valid {
             self.note_verify_failure();
+            return false;
         }
+        // Hand the freshly computed hashes to [`complete_piece`](Self::complete_piece):
+        // its Merkle-leaf bookkeeping hashes the same bytes again, which for
+        // big pieces costs a whole second pass over the torrent.
+        let memo = verified_hash_memo();
+        *memo.lock().unwrap() = Some((self as *const Shared as usize, index, sha_leaf, v2_leaf));
         valid
     }
 
     /// The hash check behind [`verify_piece`](Self::verify_piece), without
-    /// the failure accounting.
-    fn piece_matches_hash(&self, index: u32, data: &[u8]) -> bool {
+    /// the failure accounting. Returns the computed leaf hashes so the
+    /// completion bookkeeping never has to hash the same bytes twice.
+    fn piece_matches_hash(
+        &self,
+        index: u32,
+        data: &[u8],
+    ) -> (bool, Option<[u8; 20]>, Option<[u8; 32]>) {
         let entry = self.v2_pieces.get(index as usize).and_then(Option::as_ref);
+        let mut v2_leaf = None;
         if let Some(entry) = entry {
             let computed = entry.compute(data);
             // Cross-validate against the v2 tree whenever a piece hash is
             // known, for hybrid torrents as well as pure v2 ones.
             if let Some(expected) = entry.expected(&self.v2_layers) {
                 if expected != computed {
-                    return false;
+                    return (false, None, None);
                 }
             }
+            v2_leaf = Some(computed);
             if self.v2_only {
-                return true;
+                return (true, None, v2_leaf);
             }
         }
         let data_hash = sha1::sha1(data);
         if self.has_piece_hashes {
-            return self.pieces.get(index as usize) == Some(&data_hash);
+            let valid = self.pieces.get(index as usize) == Some(&data_hash);
+            return (valid, Some(data_hash), v2_leaf);
         }
         // Record provisionally for the final root check; `complete_piece`
         // replaces this with the kept copy's hash. Never overwrite a hash
@@ -276,7 +320,7 @@ impl Shared {
                 }
             }
         }
-        true
+        (true, Some(data_hash), v2_leaf)
     }
 
     /// BEP 30 hash list for `piece` built from the hashes known so far.
@@ -702,21 +746,33 @@ impl Shared {
             .unwrap()
             .write_at(piece as u64 * self.piece_length, data)?;
         // Hashes of the kept copy, computed before the bookkeeping so the
-        // hashing does not run under the `have` lock either.
-        // Record the Merkle leaf only for the copy that is actually kept.
-        // A duplicate download in endgame can finish later with different
-        // bytes; recording it in `verify_piece` would overwrite the hash of
-        // the accepted piece and make the final root check fail.
-        let v2_leaf = self
-            .v2_pieces
-            .get(piece as usize)
-            .and_then(Option::as_ref)
-            .map(|entry| entry.compute(data));
-        // The SHA-1 of the kept copy: later BEP 30 uploads can prove it, and
-        // the final root check has every completed leaf. Only a piece that
-        // actually completed reaches this point, so an endgame duplicate can
-        // never replace it.
-        let sha_leaf = self.merkle_leaves.as_ref().map(|_| sha1::sha1(data));
+        // hashing does not run under the `have` lock either. The hashes
+        // `verify_piece` computed for these exact bytes are reused when
+        // they are still the most recent ones; otherwise they are computed
+        // here. Either way the Merkle leaf is only recorded for the copy
+        // that is actually kept: a duplicate download in endgame can finish
+        // later with different bytes, and recording it in `verify_piece`
+        // would overwrite the hash of the accepted piece and make the final
+        // root check fail.
+        let memo_sha;
+        let memo_v2;
+        {
+            let memo = verified_hash_memo().lock().unwrap();
+            let (sha, v2) = memo_matches(&memo, self, piece);
+            memo_sha = sha;
+            memo_v2 = v2;
+        }
+        let v2_leaf = memo_v2.or_else(|| {
+            self.v2_pieces
+                .get(piece as usize)
+                .and_then(Option::as_ref)
+                .map(|entry| entry.compute(data))
+        });
+        let sha_leaf = match memo_sha {
+            Some(hash) => Some(hash),
+            None if self.merkle_leaves.is_some() => Some(sha1::sha1(data)),
+            None => None,
+        };
         {
             let mut have = self.have.lock().unwrap();
             have.set(piece as usize);
