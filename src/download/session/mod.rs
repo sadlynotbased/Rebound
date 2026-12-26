@@ -601,8 +601,9 @@ pub(super) fn run_peer(
                     };
                     // The piece was completed by another peer (an endgame
                     // duplicate): stop pulling the rest of a copy that would
-                    // never be kept.
-                    if shared.have.lock().unwrap().get(index as usize) {
+                    // never be kept. Skip the lock outside endgame: a single
+                    // peer can't complete a piece we still hold.
+                    if shared.endgame() && shared.have.lock().unwrap().get(index as usize) {
                         let job = jobs.remove(position);
                         cancel_job(stream, &job)?;
                         in_flight = in_flight.saturating_sub(job.rejected_in_flight());
@@ -639,7 +640,11 @@ pub(super) fn run_peer(
                     job.progress = Instant::now();
                     // Keep the global claim tracker current so an idle peer
                     // can tell this piece is still moving (endgame recovery).
-                    shared.note_block(index);
+                    // Throttle: stale reclaim uses a 10s window, so per-block
+                    // updates are wasted lock traffic on a fast transfer.
+                    if job.received_count == 1 || job.received_count % 16 == 0 {
+                        shared.note_block(index);
+                    }
                     choke.record_download(connection, data.len() as u64);
                     conn_bytes += data.len() as u64;
                     in_flight = in_flight.saturating_sub(1);
