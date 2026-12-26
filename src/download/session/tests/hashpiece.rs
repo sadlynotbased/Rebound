@@ -138,6 +138,7 @@ fn spawn_session(
             &mut peer_has,
             false,
             true,
+            true,
             None,
         );
     })

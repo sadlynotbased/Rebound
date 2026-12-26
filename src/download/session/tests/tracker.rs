@@ -18,7 +18,7 @@ fn spawn_idle_session(
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
         handshake::read(&mut socket, &[1; 20]).unwrap();
-        handshake::write(&mut socket, &[1; 20], &[2; 20], true, false).unwrap();
+        handshake::write(&mut socket, &[1; 20], &[2; 20], true, true).unwrap();
         let mut stream = PeerStream::Plain(socket);
         let mut peer_has = None;
         choke.register(1);
@@ -30,6 +30,7 @@ fn spawn_idle_session(
             1,
             address,
             &mut peer_has,
+            true,
             true,
             true,
             None,

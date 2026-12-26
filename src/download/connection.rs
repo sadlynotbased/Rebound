@@ -195,6 +195,7 @@ pub(super) fn peer_worker(
     };
     let _ = stream.set_read_timeout(Some(timeout));
     let peer_fast = handshake.reserved[handshake::FAST_BIT.0] & handshake::FAST_BIT.1 != 0;
+    let peer_extensions = crate::peer::supports_extension(&handshake.reserved);
 
     // Resolve duplicate connections to the same peer, keeping the one with
     // the higher canonical priority (BEP 40).
@@ -219,6 +220,7 @@ pub(super) fn peer_worker(
         &mut peer_has,
         false,
         peer_fast,
+        peer_extensions,
         Some(&slot),
     );
     choke.unregister(connection);

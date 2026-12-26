@@ -216,6 +216,7 @@ pub(super) fn run_peer(
     peer_has: &mut Option<Bitfield>,
     keep_alive: bool,
     peer_fast: bool,
+    peer_extensions: bool,
     slot: Option<&ConnectionSlot>,
 ) -> io::Result<()> {
     // A rendezvous message carries this endpoint to the target peer, and the
@@ -243,8 +244,12 @@ pub(super) fn run_peer(
     // BEP 16 tracks each connection's hidden piece by connection id.
     shared.register_super_peer(connection);
 
-    // Announce our extensions, our pieces and our interest. A partial seed
-    // (BEP 21) additionally advertises `upload_only`.
+    // Announce our extensions, our pieces and our interest — but only to
+    // peers that advertised extension support themselves. Strict clients
+    // from before BEP 10 (btpd) close the connection on an unknown message
+    // id, which would leave them unable to download from us at all. For
+    // them the plain bitfield and unchoke carry everything they need.
+
     let upload_only = shared.is_upload_only();
     let mut handshake = extension_handshake(upload_only, shared.private);
     // BEP 28 advertises the hash of our tracker list, so a peer holding the
@@ -252,13 +257,15 @@ pub(super) fn run_peer(
     if !shared.private {
         handshake = extension::set_tracker_hash(handshake, &learned_trackers(&shared.info_hash));
     }
-    wire::write_message(
-        stream,
-        &wire::Message::Extended {
-            id: extension::HANDSHAKE_ID,
-            payload: handshake,
-        },
-    )?;
+    if peer_extensions {
+        wire::write_message(
+            stream,
+            &wire::Message::Extended {
+                id: extension::HANDSHAKE_ID,
+                payload: handshake,
+            },
+        )?;
+    }
     {
         // Superseeding advertises nothing until the swarm holds every piece.
         let advertised = shared.advertised();

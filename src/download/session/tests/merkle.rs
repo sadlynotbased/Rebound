@@ -166,6 +166,7 @@ fn spawn_merkle_session(
             &mut peer_has,
             false,
             true,
+            true,
             None,
         )
     })
@@ -193,6 +194,17 @@ fn run_hashpiece_peer(corrupt: bool) -> (Arc<Shared>, PathBuf, Option<u32>, io::
     wire::write_message(
         &mut socket,
         &wire::Message::Bitfield(bitfield.as_bytes().to_vec()),
+    )
+    .unwrap();
+    // The peer uses extended id 7 for the hashpiece messages it receives.
+    let ext_handshake =
+        Value::dict([("m", Value::dict([(extension::TR_HASHPIECE, Value::int(7))]))]);
+    wire::write_message(
+        &mut socket,
+        &wire::Message::Extended {
+            id: extension::HANDSHAKE_ID,
+            payload: bencode::encode_to_vec(&ext_handshake),
+        },
     )
     .unwrap();
     wire::write_message(&mut socket, &wire::Message::Unchoke).unwrap();

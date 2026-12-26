@@ -88,6 +88,7 @@ fn uploads_pieces_to_interested_peers() {
             &mut peer_has,
             true,
             true,
+            true,
             None,
         );
     });

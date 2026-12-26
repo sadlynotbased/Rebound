@@ -348,6 +348,7 @@ fn a_duplicate_job_for_a_completed_piece_is_cancelled() {
             &mut peer_has,
             false,
             true,
+            true,
             None,
         );
     });

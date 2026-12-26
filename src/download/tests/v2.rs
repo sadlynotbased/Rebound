@@ -390,6 +390,7 @@ fn spawn_run_peer(
             &mut peer_has,
             keep_alive,
             true,
+            false,
             None,
         )
     });

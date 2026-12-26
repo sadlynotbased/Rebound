@@ -115,6 +115,7 @@ fn a_storage_write_failure_puts_the_piece_back_in_the_queue() {
             &mut peer_has,
             false,
             true,
+            true,
             None,
         )
     });

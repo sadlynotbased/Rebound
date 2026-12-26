@@ -240,6 +240,7 @@ pub(super) fn serve_established(
     duplicates: Arc<DuplicateGuard>,
 ) -> io::Result<()> {
     let peer_fast = handshake.reserved[handshake::FAST_BIT.0] & handshake::FAST_BIT.1 != 0;
+    let peer_extensions = crate::peer::supports_extension(&handshake.reserved);
 
     // Resolve duplicate connections to the same peer, keeping the one with
     // the higher canonical priority (BEP 40).
@@ -264,6 +265,7 @@ pub(super) fn serve_established(
         &mut peer_has,
         true,
         peer_fast,
+        peer_extensions,
         Some(&slot),
     );
     pool.note_disconnected(address);
