@@ -322,9 +322,7 @@ fn race_attempts(
             }
             Ok((name, Err(error))) => {
                 if debug_enabled() {
-                    crate::ui::message(&format!(
-                        "  reb debug: {name} attempt failed: {error}"
-                    ));
+                    crate::ui::message(&format!("  reb debug: {name} attempt failed: {error}"));
                 }
                 failure = Some(error)
             }

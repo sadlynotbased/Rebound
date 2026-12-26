@@ -8,7 +8,7 @@ use crate::local_tracker;
 use crate::lsd;
 use crate::magnet::Magnet;
 use crate::metadata::{self, TorrentInfo, V2Info};
-use crate::peer::{self, extension, handshake, pex, utp, wire, PeerStream};
+use crate::peer::{self, extension, handshake, mse, pex, utp, wire, PeerStream};
 use crate::resources;
 use crate::sha1;
 use crate::storage::Storage;

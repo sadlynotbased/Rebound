@@ -154,8 +154,8 @@ pub(super) fn handle_incoming(
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
     let local = stream.local_addr()?;
-    serve_incoming(
-        PeerStream::Plain(stream),
+    serve_tcp(
+        stream,
         address,
         Some(local),
         shared,
@@ -166,37 +166,13 @@ pub(super) fn handle_incoming(
     )
 }
 
-/// Serve an incoming connection accepted over uTP.
-///
-/// uTP is not encrypted, so the BitTorrent handshake runs directly on the
-/// stream (there is no MSE step).
+/// Serve a TCP connection: detect whether the peer dialled in plaintext
+/// (first byte = protocol length 19) or with an MSE obfuscated handshake
+/// (first byte of its DH public key), establish that handshake, and hand
+/// the established session to the common peer loop.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn handle_incoming_utp(
-    stream: utp::UtpStream,
-    address: SocketAddr,
-    local: SocketAddr,
-    shared: Arc<Shared>,
-    pool: Arc<PeerPool>,
-    choke: Arc<ChokeManager>,
-    peer_id: [u8; 20],
-    duplicates: Arc<DuplicateGuard>,
-) -> io::Result<()> {
-    serve_incoming(
-        PeerStream::Utp(stream),
-        address,
-        Some(local),
-        shared,
-        pool,
-        choke,
-        peer_id,
-        duplicates,
-    )
-}
-
-/// Exchange handshakes on an accepted stream and run its peer session.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn serve_incoming(
-    mut stream: PeerStream,
+fn serve_tcp(
+    stream: std::net::TcpStream,
     address: SocketAddr,
     local: Option<SocketAddr>,
     shared: Arc<Shared>,
@@ -205,16 +181,64 @@ pub(super) fn serve_incoming(
     peer_id: [u8; 20],
     duplicates: Arc<DuplicateGuard>,
 ) -> io::Result<()> {
-    let handshake = match shared.info_hash_v2 {
-        Some(hash) if shared.v2_only => handshake::read_v2(&mut stream, &hash)?,
-        _ => handshake::read(&mut stream, &shared.info_hash)?,
-    };
-    match shared.info_hash_v2 {
-        Some(hash) if shared.v2_only => {
-            handshake::write_v2(&mut stream, &hash, &peer_id, true, false)?
+    let mut first = [0u8; 1];
+    stream.peek(&mut first)?;
+    let plaintext = first[0] as usize == handshake::PROTOCOL.len();
+    let (stream, handshake) = if plaintext {
+        let mut stream = stream;
+        let handshake = match shared.info_hash_v2 {
+            Some(hash) if shared.v2_only => handshake::read_v2(&mut stream, &hash)?,
+            _ => handshake::read(&mut stream, &shared.info_hash)?,
+        };
+        match shared.info_hash_v2 {
+            Some(hash) if shared.v2_only => {
+                handshake::write_v2(&mut stream, &hash, &peer_id, true, false)?
+            }
+            _ => handshake::write(&mut stream, &shared.info_hash, &peer_id, true, false)?,
         }
-        _ => handshake::write(&mut stream, &shared.info_hash, &peer_id, true, false)?,
-    }
+        (PeerStream::Plain(stream), handshake)
+    } else {
+        let (mut stream, initial_payload) = mse::accept(stream, &shared.info_hash)?;
+        // The initial payload, when present, is the peer's handshake.
+        let handshake = if initial_payload.len() >= 68 {
+            match shared.info_hash_v2 {
+                Some(hash) if shared.v2_only => {
+                    handshake::read_v2(&mut initial_payload.as_slice(), &hash)?
+                }
+                _ => handshake::read(&mut initial_payload.as_slice(), &shared.info_hash)?,
+            }
+        } else {
+            match shared.info_hash_v2 {
+                Some(hash) if shared.v2_only => handshake::read_v2(&mut stream, &hash)?,
+                _ => handshake::read(&mut stream, &shared.info_hash)?,
+            }
+        };
+        match shared.info_hash_v2 {
+            Some(hash) if shared.v2_only => {
+                handshake::write_v2(&mut stream, &hash, &peer_id, true, false)?
+            }
+            _ => handshake::write(&mut stream, &shared.info_hash, &peer_id, true, false)?,
+        }
+        (PeerStream::Encrypted(Box::new(stream)), handshake)
+    };
+    serve_established(
+        stream, handshake, address, local, shared, pool, choke, peer_id, duplicates,
+    )
+}
+
+/// The common peer loop for a handshake that is already established.
+#[allow(clippy::too_many_arguments)]
+fn serve_established(
+    mut stream: PeerStream,
+    handshake: handshake::Handshake,
+    address: SocketAddr,
+    local: Option<SocketAddr>,
+    shared: Arc<Shared>,
+    pool: Arc<PeerPool>,
+    choke: Arc<ChokeManager>,
+    _peer_id: [u8; 20],
+    duplicates: Arc<DuplicateGuard>,
+) -> io::Result<()> {
     let peer_fast = handshake.reserved[handshake::FAST_BIT.0] & handshake::FAST_BIT.1 != 0;
 
     // Resolve duplicate connections to the same peer, keeping the one with
@@ -246,4 +270,62 @@ pub(super) fn serve_incoming(
     choke.unregister(connection);
     duplicates.unregister(&slot);
     result
+}
+
+/// Serve an incoming connection accepted over uTP.
+///
+/// uTP is not encrypted, so the BitTorrent handshake runs directly on the
+/// stream (there is no MSE step).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn handle_incoming_utp(
+    stream: utp::UtpStream,
+    address: SocketAddr,
+    local: SocketAddr,
+    shared: Arc<Shared>,
+    pool: Arc<PeerPool>,
+    choke: Arc<ChokeManager>,
+    peer_id: [u8; 20],
+    duplicates: Arc<DuplicateGuard>,
+) -> io::Result<()> {
+    serve_incoming(
+        PeerStream::Utp(stream),
+        address,
+        Some(local),
+        shared,
+        pool,
+        choke,
+        peer_id,
+        duplicates,
+    )
+}
+
+/// Exchange handshakes on an accepted uTP stream and run its peer session.
+///
+/// uTP is not encrypted, so the BitTorrent handshake runs directly on the
+/// stream (there is no MSE step) — this is the uTP counterpart of
+/// [`serve_tcp`], sharing its tail via [`serve_established`].
+#[allow(clippy::too_many_arguments)]
+pub(super) fn serve_incoming(
+    mut stream: PeerStream,
+    address: SocketAddr,
+    local: Option<SocketAddr>,
+    shared: Arc<Shared>,
+    pool: Arc<PeerPool>,
+    choke: Arc<ChokeManager>,
+    peer_id: [u8; 20],
+    duplicates: Arc<DuplicateGuard>,
+) -> io::Result<()> {
+    let handshake = match shared.info_hash_v2 {
+        Some(hash) if shared.v2_only => handshake::read_v2(&mut stream, &hash)?,
+        _ => handshake::read(&mut stream, &shared.info_hash)?,
+    };
+    match shared.info_hash_v2 {
+        Some(hash) if shared.v2_only => {
+            handshake::write_v2(&mut stream, &hash, &peer_id, true, false)?
+        }
+        _ => handshake::write(&mut stream, &shared.info_hash, &peer_id, true, false)?,
+    }
+    serve_established(
+        stream, handshake, address, local, shared, pool, choke, peer_id, duplicates,
+    )
 }

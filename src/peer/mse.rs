@@ -414,5 +414,95 @@ fn find_vc(stream: &mut TcpStream, key: &[u8; 20]) -> io::Result<[u8; 8]> {
     Err(invalid("MSE VC not found"))
 }
 
+/// Perform the MSE handshake as the responding side.
+///
+/// Peers that prefer encryption dial us with an obfuscated handshake (its
+/// RSA public key almost never starts with the plaintext protocol length,
+/// so the incoming connection's first byte tells the two apart). On
+/// success the returned stream encrypts writes and decrypts reads with
+/// RC4, ready for the regular BitTorrent handshake.
+///
+/// The initiator's obfuscated handshake may carry an initial payload
+/// (`IA`) — usually its BitTorrent handshake, which the caller parses
+/// instead of reading it from the stream again.
+pub fn accept(
+    mut stream: TcpStream,
+    info_hash: &[u8; 20],
+) -> io::Result<(EncryptedStream, Vec<u8>)> {
+    // PadA (initiator padding before the key) is zero for the clients we
+    // interoperate with; the DH verification below rejects misreads.
+    let mut remote_public = [0u8; 96];
+    stream.read_exact(&mut remote_public)?;
+    let private_key = random_private_key();
+    let shared_secret = mod_pow(&remote_public, &private_key);
+    let public = mod_pow(&[2], &private_key);
+    stream.write_all(&public)?;
+
+    // The initiator's HASH1 proves the key exchange; the encrypted XOR of
+    // HASH2 and HASH3 that follows proves the torrent.
+    let mut sync = [0u8; 20];
+    stream.read_exact(&mut sync)?;
+    if hash(&[b"req1", &shared_secret]) != sync {
+        return Err(invalid("MSE key exchange failed"));
+    }
+
+    // Key directions match [`connect`]: the initiator encrypts with keyA,
+    // we encrypt with keyB.
+    let key_a = hash(&[b"keyA", &shared_secret, info_hash]);
+    let key_b = hash(&[b"keyB", &shared_secret, info_hash]);
+    let mut decrypt = Rc4::new(&key_a);
+    let mut encrypt = Rc4::new(&key_b);
+    decrypt.discard(RC4_DISCARD);
+    encrypt.discard(RC4_DISCARD);
+
+    // HASH2 xor HASH3, then the verification constant, the crypto offers
+    // and the initial payload length, all encrypted.
+    let mut xor = [0u8; 20];
+    read_encrypted(&mut stream, &mut decrypt, &mut xor)?;
+    let req2 = hash(&[b"req2", info_hash]);
+    let req3 = hash(&[b"req3", &shared_secret]);
+    for index in 0..20 {
+        if xor[index] != req2[index] ^ req3[index] {
+            return Err(invalid("MSE torrent check failed"));
+        }
+    }
+    let mut verification = [0u8; 8];
+    read_encrypted(&mut stream, &mut decrypt, &mut verification)?;
+    if verification != [0u8; 8] {
+        return Err(invalid("bad MSE VC"));
+    }
+    let mut provide = [0u8; 4];
+    read_encrypted(&mut stream, &mut decrypt, &mut provide)?;
+    if u32::from_be_bytes(provide) & CRYPTO_RC4 == 0 {
+        return Err(invalid("peer offered no supported crypto mode"));
+    }
+    let mut length = [0u8; 2];
+    read_encrypted(&mut stream, &mut decrypt, &mut length)?;
+    let initial = u16::from_be_bytes(length) as usize;
+    let mut initial_payload = vec![0u8; initial];
+    read_encrypted(&mut stream, &mut decrypt, &mut initial_payload)?;
+
+    // Our reply: the verification constant, RC4 selected, and padding
+    // (PadD). No initial payload — the BitTorrent handshake we send next
+    // is the reply to what `initial_payload` already carried.
+    let pad_len = (util::random_u32() % 512) as usize;
+    let mut reply = Vec::with_capacity(8 + 4 + 2 + pad_len);
+    reply.extend_from_slice(&[0u8; 8]);
+    reply.extend_from_slice(&CRYPTO_RC4.to_be_bytes());
+    reply.extend_from_slice(&(pad_len as u16).to_be_bytes());
+    reply.extend_from_slice(&util::random_bytes(pad_len));
+    encrypt.apply(&mut reply);
+    stream.write_all(&reply)?;
+
+    Ok((
+        EncryptedStream {
+            inner: stream,
+            encrypt,
+            decrypt,
+        },
+        initial_payload,
+    ))
+}
+
 #[cfg(test)]
 mod tests;
