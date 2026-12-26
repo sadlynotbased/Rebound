@@ -228,7 +228,7 @@ fn serve_tcp(
 
 /// The common peer loop for a handshake that is already established.
 #[allow(clippy::too_many_arguments)]
-fn serve_established(
+pub(super) fn serve_established(
     mut stream: PeerStream,
     handshake: handshake::Handshake,
     address: SocketAddr,
