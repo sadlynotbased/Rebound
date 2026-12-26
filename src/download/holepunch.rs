@@ -46,7 +46,7 @@ pub(super) fn can_interrupt_reads(stream: &PeerStream) -> bool {
 }
 
 /// Apply a read timeout to whichever stream can honour it.
-fn set_read_timeout(stream: &PeerStream, timeout: Option<Duration>) -> io::Result<()> {
+pub(super) fn set_read_timeout(stream: &PeerStream, timeout: Option<Duration>) -> io::Result<()> {
     match stream {
         PeerStream::Utp(utp) => utp.set_read_timeout(timeout),
         other => other.set_read_timeout(timeout),
@@ -69,20 +69,40 @@ pub(super) enum PromptRead {
 /// This lets an idle connection notice messages queued for it (see
 /// [`HOLEPUNCH_POLL`]) without ever abandoning a partially read frame: as soon
 /// as the first bytes are read the normal [`PEER_READ_TIMEOUT`] is restored.
+///
+/// `leftover` carries bytes read past the previous message boundary on the
+/// same stream; see [`wire::read_message_buf`].
 pub(super) fn read_message_prompt(
     stream: &mut PeerStream,
     poll: Duration,
+    leftover: &mut Vec<u8>,
 ) -> io::Result<PromptRead> {
+    if !leftover.is_empty() {
+        // A complete buffered message is returned immediately by
+        // `read_message_buf`; a partial frame must continue with the normal
+        // timeout so we never desynchronise the stream.
+        set_read_timeout(stream, Some(PEER_READ_TIMEOUT))?;
+        return match wire::read_message_buf(stream, leftover) {
+            Ok(Some(message)) => Ok(PromptRead::Message(message)),
+            Ok(None) => Ok(PromptRead::Closed),
+            Err(error) => Err(error),
+        };
+    }
     let mut prompt = PromptReadStream {
         stream,
         poll,
         first: true,
     };
-    match wire::read_message(&mut prompt) {
+    match wire::read_message_buf(&mut prompt, leftover) {
         Ok(Some(message)) => Ok(PromptRead::Message(message)),
         Ok(None) => Ok(PromptRead::Closed),
         Err(error) if is_timeout(&error) => {
             set_read_timeout(prompt.stream, Some(PEER_READ_TIMEOUT))?;
+            if !leftover.is_empty() {
+                // Bytes from a mid-frame read were buffered; dropping out as
+                // Idle would desynchronise the stream.
+                return Err(error);
+            }
             Ok(PromptRead::Idle)
         }
         Err(error) => Err(error),

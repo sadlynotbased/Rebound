@@ -49,6 +49,7 @@ fn fetch_verified(
     stream: &mut (impl Read + Write),
     verify: impl Fn(&[u8]) -> bool,
 ) -> Result<Vec<u8>, MetadataError> {
+    let mut leftover = Vec::with_capacity(64 * 1024);
     let handshake = extension::encode_handshake(None);
     wire::write_message(
         stream,
@@ -59,7 +60,7 @@ fn fetch_verified(
     )?;
 
     let handshake = loop {
-        match wire::read_message(stream)? {
+        match wire::read_message_buf(stream, &mut leftover)? {
             Some(wire::Message::Extended {
                 id: extension::HANDSHAKE_ID,
                 payload,
@@ -105,7 +106,7 @@ fn fetch_verified(
     )?;
 
     while received_count < piece_count {
-        match wire::read_message(stream)? {
+        match wire::read_message_buf(stream, &mut leftover)? {
             Some(wire::Message::Extended { id, payload }) if id == extension::OUR_METADATA_ID => {
                 match extension::decode_metadata_message(&payload)? {
                     extension::MetadataMessage::Data {

@@ -103,58 +103,83 @@ pub enum Message {
     HashReject(HashRequestHeader),
 }
 
-/// Largest message read into the reusable per-thread scratch buffer.
-///
-/// Anything bigger (piece blocks, whole bitfields, large extension payloads)
-/// is read into a buffer the message then owns, so its bulk fields can take
-/// over that memory without a second copy.
+/// Largest message payload copied out of the per-connection read buffer by
+/// value. Anything bigger is also copied out, but kept as an owned buffer so
+/// bulk fields can be moved out without another copy.
 const INLINE_MAX: usize = 1024;
 
 thread_local! {
-    /// Reusable read buffer for small inbound message payloads. One buffer
-    /// per thread: each connection reads on its own thread, and a single
-    /// read call is never interleaved with another on the same thread.
-    static READ_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     /// Reusable frame buffer for outbound messages (length prefix included).
     static WRITE_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Read one message; `Ok(None)` means the peer closed the connection cleanly.
 ///
-/// The hot inbound message is a 16 KiB block: it is read exactly once into a
-/// buffer the `piece` message then owns (no intermediate copy), while small
-/// chatty messages (`have`, `request`, `cancel`, choke state) reuse a
-/// per-thread buffer so they do not churn the allocator.
+/// This is a one-shot compatibility wrapper for callers that read a single
+/// stream with no buffered carry-over. Hot paths that read many messages from
+/// the same connection should use [`read_message_buf`] to reuse bytes from a
+/// single `read()` across message boundaries.
 pub fn read_message<R: Read>(reader: &mut R) -> io::Result<Option<Message>> {
-    let mut length_buffer = [0u8; 4];
-    match reader.read_exact(&mut length_buffer) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(error) => return Err(error),
-    }
-    let length = u32::from_be_bytes(length_buffer);
-    if length == 0 {
-        return Ok(Some(Message::KeepAlive));
-    }
-    if length > MAX_MESSAGE_SIZE {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "peer message too large",
-        ));
-    }
-    let length = length as usize;
-    if length <= INLINE_MAX {
-        READ_SCRATCH.with(|scratch| -> io::Result<Option<Message>> {
-            let mut scratch = scratch.borrow_mut();
-            scratch.clear();
-            scratch.resize(length, 0);
-            reader.read_exact(&mut scratch[..])?;
-            Ok(Some(parse_payload(&scratch)?))
-        })
-    } else {
-        let mut payload = vec![0u8; length];
-        reader.read_exact(&mut payload)?;
-        Ok(Some(parse_owned_payload(payload)?))
+    let mut leftover = Vec::new();
+    read_message_buf(reader, &mut leftover)
+}
+
+/// Read one length-prefixed peer message, buffering bytes that arrive past the
+/// end of the current message in `leftover` for the next call.
+///
+/// `leftover` must be the same buffer passed to every read on the same stream.
+/// A single `read()` often returns several pipelined messages; keeping the
+/// surplus avoids an extra syscall per message on fast links.
+///
+/// Returns `Ok(None)` on a clean EOF before a new message starts. If EOF
+/// arrives mid-message, returns `UnexpectedEof`.
+pub fn read_message_buf<R: Read>(
+    reader: &mut R,
+    leftover: &mut Vec<u8>,
+) -> io::Result<Option<Message>> {
+    loop {
+        if leftover.len() >= 4 {
+            let length = u32::from_be_bytes(leftover[0..4].try_into().unwrap());
+            if length == 0 {
+                leftover.drain(..4);
+                return Ok(Some(Message::KeepAlive));
+            }
+            if length > MAX_MESSAGE_SIZE {
+                leftover.clear();
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "peer message too large",
+                ));
+            }
+            let total = 4 + length as usize;
+            if leftover.len() >= total {
+                let payload = leftover[4..total].to_vec();
+                leftover.drain(..total);
+                let message = if payload.len() <= INLINE_MAX {
+                    // Small control messages: parse from the borrowed slice;
+                    // their owned fields are tiny.
+                    parse_payload(&payload)?
+                } else {
+                    parse_owned_payload(payload)?
+                };
+                return Ok(Some(message));
+            }
+        }
+
+        let mut chunk = [0u8; 64 * 1024];
+        match reader.read(&mut chunk) {
+            Ok(0) => {
+                if leftover.is_empty() {
+                    return Ok(None);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "peer message truncated by EOF",
+                ));
+            }
+            Ok(n) => leftover.extend_from_slice(&chunk[..n]),
+            Err(error) => return Err(error),
+        }
     }
 }
 
