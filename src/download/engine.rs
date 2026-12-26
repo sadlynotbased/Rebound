@@ -234,6 +234,7 @@ pub(super) fn download_pieces(
         Some(v2) => (Some(v2.info_hash), v2.pieces, v2.layers),
         None => (None, Vec::new(), BTreeMap::new()),
     };
+    let had_super_seed = super_seed.is_some();
     let shared = Arc::new(Shared {
         info_hash: *info_hash,
         private: info.private,
@@ -352,15 +353,41 @@ pub(super) fn download_pieces(
         thread::spawn(move || monitor_progress(monitor_shared, monitor_pool));
         run_workers(
             Arc::clone(&shared),
-            pool,
+            Arc::clone(&pool),
             *peer_id,
             options.timeout,
             peer_limit,
             trackers,
             options,
             Arc::clone(&choke),
-            duplicates,
+            Arc::clone(&duplicates),
         );
+    }
+    if options.seed && shared.finished.load(Ordering::Relaxed) && !had_super_seed {
+        // A seeder has no pieces to request, so the worker loop would exit
+        // immediately and the seeder would only ever accept incoming
+        // connections. Leechers that refuse to dial out still need to be
+        // served: re-announce to discover them and dial their addresses.
+        let dialer_shared = Arc::clone(&shared);
+        let dialer_pool = Arc::clone(&pool);
+        let dialer_choke = Arc::clone(&choke);
+        let dialer_duplicates = duplicates;
+        let dialer_trackers = trackers.to_vec();
+        let dialer_options = options.clone();
+        let dialer_peer_id = *peer_id;
+        let dialer_limit = peer_limit;
+        thread::spawn(move || {
+            run_seed_dialer(
+                dialer_shared,
+                dialer_pool,
+                dialer_choke,
+                dialer_duplicates,
+                dialer_peer_id,
+                dialer_trackers,
+                dialer_options,
+                dialer_limit,
+            );
+        });
     }
 
     for handle in web_handles {
@@ -442,6 +469,85 @@ fn push_progress(shared: &Shared, pool: &PeerPool, total_bytes: u64) {
         peers_used,
         peers_found,
     });
+}
+
+/// Keep a seeder connected to the swarm.
+///
+/// A seeder never requests pieces, so the download worker loop has nothing
+/// to wait for and would exit immediately; a seeder that only accepts
+/// incoming connections starves leechers that refuse to dial out. This
+/// loop re-announces to the trackers to discover leechers and dials their
+/// addresses, so the leecher sees an incoming connection and uploads flow.
+/// Runs until the process ends (a seeder lives until Ctrl-C).
+#[allow(clippy::too_many_arguments)]
+fn run_seed_dialer(
+    shared: Arc<Shared>,
+    pool: Arc<PeerPool>,
+    choke: Arc<ChokeManager>,
+    duplicates: Arc<DuplicateGuard>,
+    peer_id: [u8; 20],
+    trackers: Vec<String>,
+    options: Options,
+    max_peers: usize,
+) {
+    let mut last_refresh = Instant::now() - options.refresh_interval;
+    loop {
+        if ui::stopped() {
+            return;
+        }
+        // Discover fresh leechers through the trackers, like the download
+        // path's refresh does; re-announces carry left = 0.
+        if last_refresh.elapsed() >= options.refresh_interval {
+            last_refresh = Instant::now();
+            let pool = Arc::clone(&pool);
+            let trackers = trackers.clone();
+            let info_hash = shared.info_hash;
+            thread::spawn(move || {
+                let summary = announce_all(&trackers, &info_hash, &peer_id, options.port, 0);
+                for address in summary.peers {
+                    pool.add(address);
+                }
+            });
+        }
+        // Dial every address whose retry has come due; the worker uploads
+        // our pieces and never requests any.
+        let mut state = pool.state.lock().unwrap();
+        while state.active < max_peers {
+            let Some(entry) = pool.take_ready(&mut state) else {
+                break;
+            };
+            state.active += 1;
+            let address = entry.address;
+            PeerPool::add_connection(&mut state, address);
+            let attempts = entry.attempts;
+            drop(state);
+            let shared_worker = Arc::clone(&shared);
+            let pool_worker = Arc::clone(&pool);
+            let choke_worker = Arc::clone(&choke);
+            let duplicates_worker = Arc::clone(&duplicates);
+            thread::spawn(move || {
+                peer_worker(
+                    address,
+                    peer_id,
+                    options.timeout,
+                    shared_worker,
+                    Arc::clone(&pool_worker),
+                    choke_worker,
+                    duplicates_worker,
+                );
+                // A seeder connection is never "finished": always let the
+                // pool retry with backoff, so churn re-dials new leechers.
+                pool_worker.worker_finished(address, attempts, false);
+            });
+            state = pool.state.lock().unwrap();
+        }
+        drop(state);
+        let wait = pool
+            .next_retry_in(&pool.state.lock().unwrap())
+            .unwrap_or(Duration::from_millis(500))
+            .min(Duration::from_millis(500));
+        thread::sleep(wait.max(Duration::from_millis(200)));
+    }
 }
 
 #[cfg(test)]
