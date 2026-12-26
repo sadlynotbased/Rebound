@@ -487,17 +487,10 @@ pub(super) fn run_peer(
             // can show per-peer rates (a no-op without REB_DEBUG).
             note_activity(connection, in_flight, jobs.len(), conn_bytes);
 
-            // Read with a short idle timeout only when we are genuinely idle:
-            // re-evaluating stale claims and draining holepunch queues matters
-            // then, but toggling the socket timeout around every message on a
-            // busy transfer is pure syscall overhead. When blocks are in
-            // flight the peer is already feeding us and the next loop turn
-            // comes as soon as a message arrives.
-            let incoming = if can_interrupt_reads(stream)
-                && in_flight == 0
-                && jobs.is_empty()
-                && holepunch_pending.is_empty()
-            {
+            // Read with a short idle timeout so claims and choke state are
+            // re-evaluated promptly (and holepunch queues are drained), while
+            // a frame that started arriving still gets the full timeout.
+            let incoming = if can_interrupt_reads(stream) {
                 match read_message_prompt(stream, IDLE_POLL)? {
                     PromptRead::Idle => continue,
                     PromptRead::Closed => None,
