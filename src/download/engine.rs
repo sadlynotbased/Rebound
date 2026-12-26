@@ -509,8 +509,10 @@ fn run_seed_dialer(
                 }
             });
         }
-        // Dial every address whose retry has come due; the worker uploads
-        // our pieces and never requests any.
+        // Dial every address whose retry has come due; the connection is
+        // served by the same loop an accepted connection uses, so the
+        // leecher receives our pieces (peer_worker is the *downloading*
+        // worker and would exit at once on a finished download).
         let mut state = pool.state.lock().unwrap();
         while state.active < max_peers {
             let Some(entry) = pool.take_ready(&mut state) else {
@@ -526,15 +528,30 @@ fn run_seed_dialer(
             let choke_worker = Arc::clone(&choke);
             let duplicates_worker = Arc::clone(&duplicates);
             thread::spawn(move || {
-                peer_worker(
-                    address,
-                    peer_id,
-                    options.timeout,
-                    shared_worker,
-                    Arc::clone(&pool_worker),
-                    choke_worker,
-                    duplicates_worker,
-                );
+                let connection = match shared_worker.info_hash_v2 {
+                    Some(hash) if shared_worker.v2_only => {
+                        peer::connect_with_handshake_v2(address, &hash, &peer_id, options.timeout)
+                    }
+                    _ => peer::connect_with_handshake(
+                        address,
+                        &shared_worker.info_hash,
+                        &peer_id,
+                        options.timeout,
+                    ),
+                };
+                if let Ok((stream, handshake)) = connection {
+                    let _ = serve_established(
+                        stream,
+                        handshake,
+                        address,
+                        None,
+                        Arc::clone(&shared_worker),
+                        Arc::clone(&pool_worker),
+                        Arc::clone(&choke_worker),
+                        peer_id,
+                        Arc::clone(&duplicates_worker),
+                    );
+                }
                 // A seeder connection is never "finished": always let the
                 // pool retry with backoff, so churn re-dials new leechers.
                 pool_worker.worker_finished(address, attempts, false);
